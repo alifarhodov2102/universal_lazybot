@@ -486,11 +486,14 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "✅ Your own custom format\n"
             "✅ Reefer temperature\n"
             "✅ Load history, weekly earnings, CSV export\n\n"
-            "⭐ <b>Telegram Stars:</b> {stars} Stars / {days} days\n\n"
+            "⭐ <b>Telegram Stars:</b>\n"
+            "30 days — <b>{s30} Stars</b>\n"
+            "60 days — <b>{s60} Stars</b>\n"
+            "90 days — <b>{s90} Stars</b>\n\n"
             "💳 <b>Card:</b>\n"
             "30 days — <b>$3</b>\n"
             "60 days — <b>$5</b>\n"
-            "90 days — <b>$8</b> (best value)\n\n"
+            "90 days — <b>$8</b>\n\n"
             "<code>5614682203258662</code>\n"
             "Ali Farhodov\n"
             "<i>After paying, send the receipt to @lazyalice_admin.</i>\n\n"
@@ -502,11 +505,14 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "✅ Ваш собственный формат\n"
             "✅ Температура рефа\n"
             "✅ История грузов, заработок за неделю, экспорт CSV\n\n"
-            "⭐ <b>Telegram Stars:</b> {stars} Stars / {days} дней\n\n"
+            "⭐ <b>Telegram Stars:</b>\n"
+            "30 дней — <b>{s30} Stars</b>\n"
+            "60 дней — <b>{s60} Stars</b>\n"
+            "90 дней — <b>{s90} Stars</b>\n\n"
             "💳 <b>Картой:</b>\n"
             "30 дней — <b>$3</b>\n"
             "60 дней — <b>$5</b>\n"
-            "90 дней — <b>$8</b> (выгоднее всего)\n\n"
+            "90 дней — <b>$8</b>\n\n"
             "<code>5614682203258662</code>\n"
             "Ali Farhodov\n"
             "<i>После оплаты отправьте чек @lazyalice_admin.</i>\n\n"
@@ -519,11 +525,14 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "✅ O‘zingizning shaxsiy formatingiz\n"
             "✅ Reefer harorati\n"
             "✅ Yuklar tarixi, haftalik daromad, CSV eksport\n\n"
-            "⭐ <b>Telegram Stars:</b> {stars} Stars / {days} kun\n\n"
+            "⭐ <b>Telegram Stars:</b>\n"
+            "30 kun — <b>{s30} Stars</b>\n"
+            "60 kun — <b>{s60} Stars</b>\n"
+            "90 kun — <b>{s90} Stars</b>\n\n"
             "💳 <b>Karta orqali:</b>\n"
             "30 kun — <b>$3</b>\n"
             "60 kun — <b>$5</b>\n"
-            "90 kun — <b>$8</b> (eng foydali)\n\n"
+            "90 kun — <b>$8</b>\n\n"
             "<code>5614682203258662</code>\n"
             "Ali Farhodov\n"
             "<i>To‘lovdan so‘ng chekni @lazyalice_admin ga yuboring.</i>\n\n"
@@ -550,6 +559,11 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "en": "✨ Pay with {stars} Stars",
         "ru": "✨ Оплатить {stars} Stars",
         "uz": "✨ {stars} Stars bilan to‘lash",
+    },
+    "btn_stars_plan": {
+        "en": "⭐ {days} days — {stars} Stars",
+        "ru": "⭐ {days} дней — {stars} Stars",
+        "uz": "⭐ {days} kun — {stars} Stars",
     },
     "btn_send_receipt": {
         "en": "📩 Send Receipt to Admin",

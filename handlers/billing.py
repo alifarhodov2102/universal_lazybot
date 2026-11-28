@@ -26,9 +26,33 @@ router = Router()
 # Plan configuration
 # ============================================================
 
+# Telegram Stars plans: invoice payload -> (days, price in Stars).
+# "pro_sub_30d" is the original payload: invoices already sent to users
+# before this update stay payable.
+STARS_PLANS = {
+    "pro_sub_30d": (30, 150),
+    "pro_sub_60d": (60, 250),
+    "pro_sub_90d": (90, 400),
+}
+
+# Kept for compatibility (the 30-day plan).
 PRO_PLAN_PAYLOAD = "pro_sub_30d"
-PRO_PLAN_PRICE_STARS = 150
-PRO_PLAN_DAYS = 30
+PRO_PLAN_DAYS, PRO_PLAN_PRICE_STARS = STARS_PLANS[PRO_PLAN_PAYLOAD]
+
+
+def _plan_for(payload: str, currency: str, amount: int) -> Optional[int]:
+    """
+    Return the number of days for a valid Stars invoice, else None.
+    Payload, currency AND exact amount must all match one plan.
+    """
+    plan = STARS_PLANS.get(payload)
+
+    if plan is None or currency != "XTR":
+        return None
+
+    days, price = plan
+
+    return days if amount == price else None
 
 
 def _normalize_datetime(
@@ -65,58 +89,93 @@ async def show_plans(
     plan_details = t(
         "plans_text",
         lang,
-        stars=PRO_PLAN_PRICE_STARS,
-        days=PRO_PLAN_DAYS,
+        s30=STARS_PLANS["pro_sub_30d"][1],
+        s60=STARS_PLANS["pro_sub_60d"][1],
+        s90=STARS_PLANS["pro_sub_90d"][1],
         ref_days=REFERRAL_BONUS_DAYS,
+    )
+
+    # One button per Stars plan; tapping opens that plan's invoice.
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=t("btn_stars_plan", lang, days=days, stars=price),
+                callback_data=f"buy_stars:{payload}",
+            )
+        ]
+        for payload, (days, price) in STARS_PLANS.items()
+    ]
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=t("btn_send_receipt", lang),
+                url="https://t.me/lazyalice_admin",
+            )
+        ]
     )
 
     await message.answer(
         plan_details,
         parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
-    prices = [
-        LabeledPrice(
-            label=t("invoice_label", lang, days=PRO_PLAN_DAYS),
-            amount=PRO_PLAN_PRICE_STARS,
-        )
-    ]
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=t(
-                        "btn_pay_stars",
-                        lang,
-                        stars=PRO_PLAN_PRICE_STARS,
-                    ),
-                    pay=True,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=t("btn_send_receipt", lang),
-                    url="https://t.me/lazyalice_admin",
-                )
-            ],
-        ]
-    )
+async def send_stars_invoice(
+    message: types.Message,
+    payload: str,
+    lang: str,
+) -> None:
+    days, price = STARS_PLANS[payload]
 
     await message.answer_invoice(
         title=t("invoice_title", lang),
-        description=t("invoice_desc", lang, days=PRO_PLAN_DAYS),
-        payload=PRO_PLAN_PAYLOAD,
+        description=t("invoice_desc", lang, days=days),
+        payload=payload,
 
         # Empty provider token is used by aiogram for Stars.
         provider_token="",
 
         currency="XTR",
-        prices=prices,
-        start_parameter="pro-sub",
-        reply_markup=keyboard,
+        prices=[
+            LabeledPrice(
+                label=t("invoice_label", lang, days=days),
+                amount=price,
+            )
+        ],
+        start_parameter=f"pro-{days}d",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=t("btn_pay_stars", lang, stars=price),
+                        pay=True,
+                    )
+                ]
+            ]
+        ),
         protect_content=True,
     )
+
+
+@router.callback_query(F.data.startswith("buy_stars:"))
+async def on_choose_stars_plan(
+    callback: types.CallbackQuery,
+) -> None:
+    payload = callback.data.split(":", 1)[1]
+
+    if payload not in STARS_PLANS or not callback.message:
+        await callback.answer()
+        return
+
+    await send_stars_invoice(
+        callback.message,
+        payload,
+        await lang_for(callback),
+    )
+
+    await callback.answer()
 
 
 # ============================================================
@@ -130,11 +189,11 @@ async def process_pre_checkout(
     """
     Validate the invoice before allowing Telegram to complete payment.
     """
-    is_valid = (
-        query.invoice_payload == PRO_PLAN_PAYLOAD
-        and query.currency == "XTR"
-        and query.total_amount == PRO_PLAN_PRICE_STARS
-    )
+    is_valid = _plan_for(
+        query.invoice_payload,
+        query.currency,
+        query.total_amount,
+    ) is not None
 
     if not is_valid:
         logger.error(
@@ -202,13 +261,13 @@ async def on_successful_payment(
     )
 
     # Never activate Pro for an unexpected invoice.
-    is_valid_payment = (
-        payment.invoice_payload == PRO_PLAN_PAYLOAD
-        and payment.currency == "XTR"
-        and payment.total_amount == PRO_PLAN_PRICE_STARS
+    plan_days = _plan_for(
+        payment.invoice_payload,
+        payment.currency,
+        payment.total_amount,
     )
 
-    if not is_valid_payment:
+    if plan_days is None:
         logger.error(
             "Payment received with invalid invoice information: "
             "user=%s payload=%r currency=%r amount=%r",
@@ -273,21 +332,22 @@ async def on_successful_payment(
                 ):
                     expire_at = (
                         current_expiry
-                        + timedelta(days=PRO_PLAN_DAYS)
+                        + timedelta(days=plan_days)
                     )
 
                 else:
                     expire_at = (
                         now
-                        + timedelta(days=PRO_PLAN_DAYS)
+                        + timedelta(days=plan_days)
                     )
 
                 user.is_pro = True
                 user.expiry_date = expire_at
 
         logger.info(
-            "Pro subscription activated: user=%s expiry=%s charge_id=%s",
+            "Pro subscription activated: user=%s days=%s expiry=%s charge_id=%s",
             tg_id,
+            plan_days,
             expire_at.isoformat(),
             payment.telegram_payment_charge_id,
         )
@@ -313,7 +373,7 @@ async def on_successful_payment(
         tg_id,
         amount=payment.total_amount,
         currency="XTR",
-        days=PRO_PLAN_DAYS,
+        days=plan_days,
         charge_id=payment.telegram_payment_charge_id,
     )
 

@@ -58,3 +58,16 @@ Reply to Alice's load message with `/change ...`, e.g. `/change rate 2800`, `/ch
 4. `/change hello`: "didn't catch what to change", and the message is unchanged.
 5. Reply to the load message with plain text: you get the /change hint.
 6. With a custom template: `/change rate 2900` keeps your format.
+
+## Stars: 30 / 60 / 90 days (new)
+`/plans` now shows three Stars buttons: 30 days = 150, 60 days = 250, 90 days = 400 Stars (same ratio as card $3 / $5 / $8). Tapping a button opens that plan's invoice.
+
+- Prices live in `STARS_PLANS` at the top of `handlers/billing.py`.
+- `pro_sub_30d` is the old payload, so invoices users already have still work.
+- Payload, currency and exact amount are checked at pre-checkout AND after payment. Days are added on top of active Pro.
+
+### Test after deploying
+1. `/plans` → three Stars buttons appear.
+2. Tap "90 days": the invoice says 400 Stars and 90 days.
+3. After paying, `/status` shows the expiry about 90 days later (or added on top of current Pro).
+4. Admin → Stats: Stars revenue counts the payment.
