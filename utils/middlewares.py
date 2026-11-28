@@ -1,15 +1,15 @@
 import logging
 import time
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 from aiogram import BaseMiddleware
 from aiogram.types import Message
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from config import ADMIN_IDS
 from database.connection import AsyncSessionLocal
-from database.models import User
+from database.models import User, UserActivity
 
 
 logger = logging.getLogger("LazyAlice.Middlewares")
@@ -175,6 +175,14 @@ class ThrottlingMiddleware(BaseMiddleware):
         ):
             return await handler(event, data)
 
+        # Photos / screenshots of RCs arrive as albums (several messages
+        # in the same second) and must not be dropped either.
+        if event.photo or (
+            event.document
+            and (event.document.mime_type or "").startswith("image/")
+        ):
+            return await handler(event, data)
+
         current_time = time.monotonic()
 
         # Periodically remove inactive users from the in-memory cache.
@@ -211,3 +219,80 @@ class ThrottlingMiddleware(BaseMiddleware):
         self.caches[user_id] = current_time
 
         return await handler(event, data)
+
+
+class ActivityMiddleware(BaseMiddleware):
+    """
+    Record that a user was active today (for DAU / WAU admin stats).
+
+    Writes to the database at most once per user per day and never
+    blocks or breaks the actual handler.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._seen_today: Dict[int, date] = {}
+
+    async def __call__(
+        self,
+        handler: Callable[
+            [Any, Dict[str, Any]],
+            Awaitable[Any],
+        ],
+        event: Any,
+        data: Dict[str, Any],
+    ) -> Any:
+        user = getattr(event, "from_user", None)
+
+        if user and not user.is_bot:
+            today = datetime.utcnow().date()
+
+            if self._seen_today.get(user.id) != today:
+                self._seen_today[user.id] = today
+
+                # Keep the cache small: forget entries from older days.
+                if len(self._seen_today) > 50000:
+                    self._seen_today = {
+                        uid: day
+                        for uid, day in self._seen_today.items()
+                        if day == today
+                    }
+
+                await self._record(user.id, today)
+
+        return await handler(event, data)
+
+    @staticmethod
+    async def _record(tg_id: int, today: date) -> None:
+        try:
+            async with AsyncSessionLocal() as session:
+                exists = await session.execute(
+                    select(UserActivity.id).where(
+                        UserActivity.tg_user_id == tg_id,
+                        UserActivity.day == today,
+                    )
+                )
+
+                if exists.scalar_one_or_none() is None:
+                    session.add(
+                        UserActivity(
+                            tg_user_id=tg_id,
+                            day=today,
+                        )
+                    )
+
+                await session.execute(
+                    update(User)
+                    .where(User.tg_id == tg_id)
+                    .values(last_active_at=datetime.utcnow())
+                )
+
+                await session.commit()
+
+        except Exception:
+            # Duplicate row from a parallel message or a DB hiccup:
+            # activity stats are not worth failing a user request.
+            logger.debug(
+                "Activity record skipped for user %s.",
+                tg_id,
+            )

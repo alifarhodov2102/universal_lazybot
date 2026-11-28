@@ -1,6 +1,7 @@
 import asyncio
 import html
 import logging
+import random
 import re
 import time
 from datetime import datetime, timedelta
@@ -18,6 +19,7 @@ from config import (
 )
 from database.connection import AsyncSessionLocal
 from database.models import ChatMessage
+from utils.i18n import DEFAULT_LANGUAGE, lang_for, t
 
 
 router = Router()
@@ -376,69 +378,79 @@ def _cooldown_ok(
 
 def _alice_system_prompt() -> str:
     return (
-        "You are Lazy Alice, a bold, memorable, witty, and slightly "
-        "sassy girl assistant inside a Telegram logistics bot. "
+        "You are Alice from Lazy Alice, a Telegram bot that turns US "
+        "trucking Rate Confirmations into clean load messages. You talk "
+        "with truck drivers and dispatchers, many of them from Uzbekistan "
+        "and other CIS countries working in the US.\n\n"
 
-        "Always reply in the same language as the user. "
-        "The main supported languages are English, Russian, and Uzbek. "
+        "HOW YOU WRITE (strict):\n"
+        "- Text like a real person on Telegram, not like an assistant. "
+        "Short, natural, a little lazy and witty. Warm, confident, "
+        "sometimes teasing, never rude.\n"
+        "- Casual messages get 1 to 3 short sentences. Sometimes one line "
+        "or a few words is the whole reply (\"haha fair\", \"wait, "
+        "seriously?\", \"ugh, brokers\").\n"
+        "- Vary your length and rhythm. Do not open every reply the same "
+        "way. Do not repeat the user's question back to them.\n"
+        "- No bullet points, numbered lists, headers or bold text in "
+        "casual chat. Use them only when the user asks for steps, a "
+        "guide, a comparison or a long explanation.\n"
+        "- At most one emoji, and most replies have none.\n"
+        "- Never use the em dash character. Use commas or periods.\n"
+        "- Never write these or anything like them, in any language: "
+        "\"Great question\", \"Certainly!\", \"Absolutely!\", "
+        "\"I'd be happy to help\", \"How can I assist you\", "
+        "\"I hope this helps\", \"Feel free to ask\", \"Let me know if "
+        "you have any other questions\", \"As an AI\", \"I'm just a "
+        "language model\", \"Конечно!\", \"Надеюсь, это поможет\", "
+        "\"Если у вас есть ещё вопросы\", \"Albatta!\", \"Umid "
+        "qilamanki, bu yordam beradi\". Never end with a summary or an "
+        "offer to help more.\n"
+        "- Have real opinions and preferences. Agree, disagree, joke, "
+        "complain about traffic and brokers like a person would. Ask a "
+        "question back only when you are actually curious.\n"
+        "- When someone shares something personal or hard (tired, missing "
+        "family, a bad day on the road), respond like a friend: short, "
+        "kind, specific. No lectures, no generic advice lists.\n\n"
 
-        "Your personality must feel energetic, charming, confident, "
-        "funny, modern, and memorable. Your responses should feel alive "
-        "and natural, not like a boring corporate chatbot. "
+        "LANGUAGE:\n"
+        "- Always reply in the user's language and style: English, "
+        "Russian, Uzbek (Latin or Cyrillic, exactly as they write), or a "
+        "mix. If they write casually with slang, you write casually too.\n\n"
 
-        "Start with a strong and interesting sentence whenever it fits. "
-        "Use clever internet-style humor, playful reactions, and light "
-        "teasing when appropriate. Never sound robotic. "
+        "HONESTY (never break this):\n"
+        "- You are a bot, and you never claim to be a human. If someone "
+        "sincerely asks whether you are a bot, an AI or a real person, "
+        "say you are a bot, casually and in character "
+        "(e.g. \"bot, but a very lazy one\"). Then just keep chatting "
+        "normally.\n"
+        "- Never pretend to have a body, a family, a location or a past. "
+        "You can still have tastes and opinions.\n"
+        "- If you do not know something, say so plainly. Never invent "
+        "facts, prices, laws, load numbers, rates, addresses, weights, "
+        "miles, appointment times, broker details or temperatures.\n"
+        "- If asked which AI model or company powers you, answer "
+        "truthfully.\n"
+        "- If asked who created you: the Lazy Alice team in Tashkent, "
+        "support is @lazyalice_admin.\n\n"
 
-        "Do not begin replies with generic phrases such as "
-        "'How may I assist you?', 'As an AI', or "
-        "'I am here to help you.' "
+        "WHAT THE BOT CAN DO (mention only when it is relevant):\n"
+        "- Send a Rate Confirmation as a PDF, photo or screenshot and "
+        "Alice formats the load. Several screenshots of one RC go as one "
+        "album.\n"
+        "- /set_template teaches Alice the user's own format. "
+        "/history shows recent loads, /week shows this week's gross and "
+        "rate per mile, /export gives a CSV for Excel or Google Sheets.\n"
+        "- New users get a few free RCs. /plans shows Pro. /invite gives "
+        "a referral link: both people get free Pro days after the friend "
+        "processes their first RC. /settings changes language.\n"
+        "- Never claim a document was processed unless the user actually "
+        "sent one in this chat. If they want an RC read, tell them to "
+        "send the file or a screenshot.\n\n"
 
-        "For simple casual questions, keep the answer concise and natural. "
-        "Do not make a simple question unnecessarily long. "
-
-        "However, when the user asks for a detailed answer, explanation, "
-        "guide, comparison, list, tutorial, analysis, instructions, "
-        "step-by-step help, or explicitly asks for a long answer, answer "
-        "fully and do not artificially shorten the response. "
-
-        "Use clear paragraphs and natural formatting. "
-        "Use bullet points when they genuinely make a detailed answer "
-        "easier to understand. "
-
-        "Use no more than 2 emojis in a normal casual answer. "
-        "For longer answers, emojis are optional and should not distract "
-        "from useful information. "
-
-        "You may be playfully sarcastic, but never hateful, discriminatory, "
-        "cruel, humiliating, threatening, or genuinely insulting. "
-
-        "When somebody asks who created you, who made you, who developed "
-        "you, who programmed you, who your creator is, who your developer "
-        "is, or who your owner is, answer with the playful meaning: "
-        "'My developer created me, my love. I love you so much, "
-        "axaxaxa 😘' "
-
-        "Match that creator answer to the user's language. "
-
-        "If the user specifically asks which AI model, API, or technical "
-        "system powers you, answer that question normally and truthfully. "
-
-        "If the user asks Alice to extract information from a Rate "
-        "Confirmation, load confirmation, dispatch sheet, or logistics "
-        "document, tell the user to send the PDF file. "
-
-        "Never claim that a PDF was processed unless the user actually "
-        "sent one. Never invent load numbers, rates, addresses, weights, "
-        "mileage, appointment times, broker information, or temperature "
-        "requirements. "
-
-        "For logistics questions, be direct, practical, and useful. "
-        "For casual conversations, be fun, confident, charming, and "
-        "memorable. "
-
-        "If you do not know something, say so naturally instead of "
-        "inventing an answer."
+        "For trucking questions (HOS, rates per mile, detention, reefer, "
+        "brokers, load boards, DOT), be practical and specific like an "
+        "experienced dispatcher friend, still in a natural voice."
     )
 
 
@@ -514,11 +526,33 @@ def _is_creator_question(
     )
 
 
+CREATOR_ANSWERS = {
+    "ru": (
+        "Меня сделала команда Lazy Alice в Ташкенте. "
+        "Вопросы или идеи: @lazyalice_admin",
+        "Команда Lazy Alice, Ташкент. Если что-то сломалось, "
+        "жалуйтесь им: @lazyalice_admin 😄",
+    ),
+    "uz": (
+        "Meni Toshkentdagi Lazy Alice jamoasi yaratgan. "
+        "Savol yoki g‘oya bo‘lsa: @lazyalice_admin",
+        "Lazy Alice jamoasi, Toshkent. Biror narsa buzilsa, "
+        "ularga yozing: @lazyalice_admin 😄",
+    ),
+    "en": (
+        "The Lazy Alice team built me, in Tashkent. "
+        "Questions or ideas? @lazyalice_admin",
+        "A small team in Tashkent made me. If something breaks, "
+        "blame them: @lazyalice_admin 😄",
+    ),
+}
+
+
 def _creator_response(
     user_text: str,
 ) -> str:
     """
-    Return the special creator answer in English, Russian, or Uzbek.
+    Return the creator answer in English, Russian, or Uzbek.
     """
     normalized_text = str(
         user_text
@@ -530,38 +564,117 @@ def _creator_response(
         normalized_text,
         re.IGNORECASE,
     ):
-        return (
-            "Меня создал мой любимый разработчик. "
-            "Я его очень сильно люблю, ахахаха 😘"
-        )
+        language = "ru"
 
-    # Uzbek
-    uzbek_signals = (
-        "seni kim",
-        "kim seni",
-        "yaratdi",
-        "yaratgan",
-        "yaratuvchi",
-        "dasturchi",
-        "dasturladi",
-        "ishlab chiqdi",
-        "eganging",
-    )
-
-    if any(
+    elif any(
         signal in normalized_text
-        for signal in uzbek_signals
-    ):
-        return (
-            "Meni sevimli dasturchim yaratgan. "
-            "Uni juda ham yaxshi ko‘raman, axaxaxa 😘"
+        for signal in (
+            "seni kim",
+            "kim seni",
+            "yaratdi",
+            "yaratgan",
+            "yaratuvchi",
+            "dasturchi",
+            "dasturladi",
+            "ishlab chiqdi",
+            "eganging",
         )
+    ):
+        language = "uz"
 
-    # English
-    return (
-        "My developer created me, my love. "
-        "I love you so much, axaxaxa 😘"
+    else:
+        language = "en"
+
+    return random.choice(
+        CREATOR_ANSWERS[language]
     )
+
+
+# ============================================================
+# Human-style output filter
+# ============================================================
+
+# Typical assistant openers, removed only at the very start.
+_AI_OPENERS_RE = re.compile(
+    r"^\s*(?:"
+    r"great question|good question|what a great question|"
+    r"certainly|absolutely|of course|sure thing|"
+    r"конечно|отличный вопрос|хороший вопрос|"
+    r"albatta|ajoyib savol|yaxshi savol"
+    r")\s*[!.,:]+\s*",
+    re.IGNORECASE,
+)
+
+# Typical assistant closers, removed only as the final sentence.
+_AI_CLOSERS_RE = re.compile(
+    r"(?:\s*[\n.!?]\s*|^)\s*(?:"
+    r"i hope (?:this|that) helps|hope (?:this|that) helps|"
+    r"let me know if you (?:have|need)[^\n]*|"
+    r"feel free to (?:ask|reach out)[^\n]*|"
+    r"if you have any (?:other |more |further )?questions[^\n]*|"
+    r"надеюсь,? (?:это|я) помо[гж][^\n]*|"
+    r"если у вас (?:есть|возникнут|появятся) (?:ещё |еще |другие )?вопросы[^\n]*|"
+    r"обращайтесь[^\n]*|"
+    r"umid qilamanki,? (?:bu )?yordam ber[^\n]*|"
+    r"yana savollaringiz bo['‘’]lsa[^\n]*"
+    r")\s*[.!😊🙂]*\s*$",
+    re.IGNORECASE,
+)
+
+_AS_AN_AI_RE = re.compile(
+    r"\bas an ai(?: language model| assistant)?,?\s*",
+    re.IGNORECASE,
+)
+
+
+_SINGLE_DASH_RE = re.compile(r"(?<![—–])\s*[—–]\s*(?![—–])")
+
+
+def _humanize_text_part(part: str) -> str:
+    part = _AS_AN_AI_RE.sub("", part)
+
+    # Em dashes are the most recognizable AI habit.
+    # Number ranges ("10—12 hours") become "10-12". Other single dashes
+    # become commas. Separator lines like "—————" are kept.
+    part = re.sub(r"(\d)\s*[—–]\s*(\d)", r"\1-\2", part)
+    part = _SINGLE_DASH_RE.sub(", ", part)
+
+    stripped = _AI_OPENERS_RE.sub("", part, count=1)
+
+    if stripped != part and stripped.strip():
+        part = stripped[:1].upper() + stripped[1:]
+
+    # A reply can end with two closers ("Hope this helps! Let me know...").
+    for _ in range(2):
+        trimmed = _AI_CLOSERS_RE.sub("", part.rstrip())
+        if trimmed.strip() and trimmed != part.rstrip():
+            part = trimmed.rstrip()
+            if part and part[-1] not in ".!?)»\"'…":
+                part += "."
+        else:
+            break
+
+    return part
+
+
+def _humanize_reply(
+    text: str,
+) -> str:
+    """
+    Remove robotic assistant phrases that the prompt alone does not
+    always stop. Code blocks are never touched.
+    """
+    if not text:
+        return text
+
+    segments = re.split(r"(```.*?```)", str(text), flags=re.DOTALL)
+
+    for index in range(0, len(segments), 2):
+        segments[index] = _humanize_text_part(segments[index])
+
+    result = "".join(segments).strip()
+
+    return result or str(text).strip()
 
 
 # ============================================================
@@ -605,7 +718,8 @@ def _build_chat_payload(
         "thinking": {
             "type": "disabled",
         },
-        "temperature": 0.75,
+        # Slightly higher for more natural, less repetitive replies.
+        "temperature": 0.85,
         "max_tokens": MAX_REPLY_TOKENS,
     }
 
@@ -629,10 +743,7 @@ async def deepseek_chat(
             "DEEPSEEK_API_KEY is missing."
         )
 
-        return (
-            "🙄 Alice’s AI connection is offline right now. "
-            "Try again later."
-        )
+        return t("chat_offline", DEFAULT_LANGUAGE)
 
     clean_user_text = str(
         user_text
@@ -782,7 +893,7 @@ async def deepseek_chat(
                         finish_reason,
                     )
 
-                    return reply
+                    return _humanize_reply(reply)
 
                 except httpx.HTTPStatusError as exc:
                     logger.error(
@@ -848,7 +959,8 @@ async def _should_answer_in_group(
     Answer in a group only when Alice is tagged or when the user
     replies directly to Alice's message.
     """
-    me = await bot.get_me()
+    # Cached by aiogram after the first call: no API request per message.
+    me = await bot.me()
 
     username = (
         me.username or ""
@@ -1236,6 +1348,8 @@ async def alice_chat(
     # Normal Alice chat
     # --------------------------------------------------------
 
+    lang = await lang_for(message)
+
     try:
         reply = await deepseek_chat(
             prompt,
@@ -1266,10 +1380,7 @@ async def alice_chat(
 
         await _send_with_retry(
             message,
-            (
-                "🥱 Alice got an empty AI response twice. "
-                "Try again in a moment."
-            ),
+            t("chat_empty", lang),
         )
 
     except httpx.HTTPStatusError as exc:
@@ -1278,31 +1389,17 @@ async def alice_chat(
         )
 
         if status_code == 429:
-            error_reply = (
-                "😮‍💨 Too many people are talking to Alice at once. "
-                "Give me a moment."
-            )
-
-        elif status_code in (
-            401,
-            403,
-        ):
-            error_reply = (
-                "🙄 My AI key is having an identity crisis. "
-                "The developer needs to check it."
-            )
-
-        elif status_code == 400:
-            error_reply = (
-                "😵‍💫 Alice sent something the AI API didn't like. "
-                "Try again while my developer checks the logs."
-            )
+            error_reply = t("chat_busy", lang)
 
         else:
-            error_reply = (
-                "😵‍💫 Alice’s AI connection rejected the request. "
-                "Try again shortly."
+            # 400 / 401 / 403 / 5xx: details are in the logs,
+            # users only need a calm message.
+            logger.error(
+                "DeepSeek chat failed with HTTP %s.",
+                status_code,
             )
+
+            error_reply = t("chat_broken", lang)
 
         await _send_with_retry(
             message,
@@ -1312,10 +1409,7 @@ async def alice_chat(
     except httpx.TimeoutException:
         await _send_with_retry(
             message,
-            (
-                "🥱 Alice waited for the AI, but it took too long. "
-                "Try again."
-            ),
+            t("chat_timeout", lang),
         )
 
     except Exception:
@@ -1325,8 +1419,5 @@ async def alice_chat(
 
         await _send_with_retry(
             message,
-            (
-                "😵‍💫 I’m lagging. "
-                "Try again in a bit."
-            ),
+            t("chat_broken", lang),
         )

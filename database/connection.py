@@ -16,7 +16,14 @@ load_dotenv()
 DB_URL = os.getenv(
     "DATABASE_URL",
     "sqlite+aiosqlite:///./bot_database.db",
-)
+) or "sqlite+aiosqlite:///./bot_database.db"
+
+# Railway often provides postgres:// or postgresql:// URLs. The async
+# engine needs the asyncpg driver name (same conversion as config.py).
+if DB_URL.startswith("postgres://"):
+    DB_URL = DB_URL.replace("postgres://", "postgresql+asyncpg://", 1)
+elif DB_URL.startswith("postgresql://"):
+    DB_URL = DB_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
 
 
 # ============================================================

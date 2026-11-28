@@ -3,19 +3,35 @@ import tempfile
 import asyncio
 import logging
 from datetime import datetime
-from typing import Dict, Any, Callable, Awaitable, Optional
+from typing import Dict, Any, Callable, Awaitable, List, Optional, Set
 
 from aiogram import Router, types, F, Bot
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from sqlalchemy import select
 
-from config import ADMIN_IDS, MAX_CONCURRENT_JOBS
+from config import (
+    ADMIN_IDS,
+    FREE_TRIAL_RCS,
+    MAX_CONCURRENT_JOBS,
+    REFERRAL_BONUS_DAYS,
+)
 from database.connection import AsyncSessionLocal
 from database.models import User
-from services.pdf_engine import extract_text_async
+from services.accounts import (
+    consume_free_rc,
+    ensure_user,
+    get_access,
+    record_load,
+    reward_referral_if_due,
+)
+from services.pdf_engine import (
+    extract_images_text_async,
+    extract_text_async,
+)
 from services.extractor import smart_extract
 from services.renderer import render_result
+from utils.i18n import lang_for, t
 
 
 logger = logging.getLogger("LazyAlice.Processor")
@@ -216,15 +232,183 @@ async def check_is_paid_user(uid: int) -> bool:
 
 
 # ============================================================
+# Free trial reservations
+# ============================================================
+
+# Free RCs that are queued but not processed yet. This stops a user
+# with 1 free RC left from queueing 5 files at once.
+pending_trial_reservations: Dict[int, int] = {}
+
+# Media groups where the "trial is over" notice was already sent,
+# so an album of 5 files produces only one notice.
+trial_notice_sent_groups: Set[str] = set()
+
+
+def _release_trial_reservation(uid: int) -> None:
+    remaining = pending_trial_reservations.get(uid, 0) - 1
+
+    if remaining > 0:
+        pending_trial_reservations[uid] = remaining
+    else:
+        pending_trial_reservations.pop(uid, None)
+
+
+async def _reserve_access(
+    message: types.Message,
+    lang: str,
+) -> Optional[bool]:
+    """
+    Decide whether this file may be processed.
+
+    Returns:
+        False -> Pro / admin (unlimited)
+        True  -> allowed as a free-trial RC (one slot reserved)
+        None  -> not allowed (the user was already told why)
+    """
+    uid = message.from_user.id
+
+    access, used = await get_access(uid)
+
+    if access == "pro":
+        return False
+
+    if access == "trial":
+        reserved = pending_trial_reservations.get(uid, 0)
+
+        if used + reserved < FREE_TRIAL_RCS:
+            pending_trial_reservations[uid] = reserved + 1
+            await ensure_user(message.from_user)
+            return True
+
+    media_group_id = message.media_group_id
+
+    if media_group_id:
+        if media_group_id in trial_notice_sent_groups:
+            return None
+
+        trial_notice_sent_groups.add(media_group_id)
+        asyncio.get_running_loop().call_later(
+            300,
+            trial_notice_sent_groups.discard,
+            media_group_id,
+        )
+
+    await message.answer(
+        t(
+            "trial_over",
+            lang,
+            total=FREE_TRIAL_RCS,
+            ref_days=REFERRAL_BONUS_DAYS,
+        ),
+        parse_mode=ParseMode.HTML,
+    )
+
+    return None
+
+
+# ============================================================
+# Errors shown to users
+# ============================================================
+
+class UnreadableFileError(Exception):
+    """The PDF or image contained no readable text."""
+
+
+class UnreadableImageError(Exception):
+    """OCR produced too little text from a photo/screenshot."""
+
+
+# Screenshots with less OCR text than this are almost certainly not
+# a readable Rate Confirmation.
+MIN_IMAGE_TEXT_LENGTH = 60
+
+
+# ============================================================
 # User queue worker
 # ============================================================
+
+async def _download_to_temp(
+    bot: Bot,
+    file_id: str,
+    suffix: str,
+) -> str:
+    telegram_file = await bot.get_file(file_id)
+
+    downloaded_file = await bot.download_file(
+        telegram_file.file_path
+    )
+
+    with tempfile.NamedTemporaryFile(
+        delete=False,
+        suffix=suffix,
+    ) as tmp:
+        tmp.write(downloaded_file.read())
+        return tmp.name
+
+
+async def _after_success(
+    bot: Bot,
+    uid: int,
+    item: Dict[str, Any],
+    data: Dict[str, Any],
+) -> None:
+    """
+    History, free-trial counting and referral bonus. Runs only after the
+    result was delivered and never affects that result.
+    """
+    chat_id = item["chat_id"]
+    lang = item.get("lang", "en")
+
+    await record_load(
+        uid,
+        data,
+        "photo" if item.get("kind") == "photo" else "pdf",
+    )
+
+    if item.get("is_trial") and not await check_is_paid_user(uid):
+        try:
+            used = await consume_free_rc(uid)
+
+            if used >= FREE_TRIAL_RCS:
+                note = t(
+                    "trial_last_used",
+                    lang,
+                    ref_days=REFERRAL_BONUS_DAYS,
+                )
+            else:
+                note = t(
+                    "trial_used_note",
+                    lang,
+                    used=used,
+                    total=FREE_TRIAL_RCS,
+                )
+
+            await safe_send(
+                bot,
+                chat_id=chat_id,
+                text=note,
+                parse_mode=ParseMode.HTML,
+            )
+
+        except Exception:
+            logger.exception(
+                "Could not count free RC for user %s.",
+                uid,
+            )
+
+    await reward_referral_if_due(
+        bot,
+        uid,
+        item.get("display_name", ""),
+    )
+
 
 async def process_user_queue(
     uid: int,
     bot: Bot,
 ):
     """
-    Process one user's PDFs sequentially.
+    Process one user's files sequentially.
 
     Different users may run simultaneously through GLOBAL_JOB_SEM.
     """
@@ -250,11 +434,12 @@ async def process_user_queue(
                 continue
 
             chat_id: int = item["chat_id"]
-            file_id: str = item["file_id"]
             status_id: int = item["status_msg_id"]
             reply_id: int = item["reply_to_id"]
+            lang: str = item.get("lang", "en")
+            kind: str = item.get("kind", "pdf")
 
-            tmp_path: Optional[str] = None
+            tmp_paths: List[str] = []
 
             try:
                 # Show a waiting status only when every processing
@@ -264,16 +449,17 @@ async def process_user_queue(
                         bot,
                         chat_id,
                         status_id,
-                        "⏳ <b>Waiting for a processing slot...</b>",
+                        t("q_waiting_slot", lang),
                     )
 
                 # This semaphore allows several users to process
-                # PDFs together while respecting the configured limit.
+                # files together while respecting the configured limit.
                 async with GLOBAL_JOB_SEM:
                     logger.info(
-                        "Processing started for user %s. "
+                        "Processing started for user %s (%s). "
                         "Available job slots after acquisition: %s",
                         uid,
+                        kind,
                         GLOBAL_JOB_SEM._value,
                     )
 
@@ -281,42 +467,71 @@ async def process_user_queue(
                         bot,
                         chat_id,
                         status_id,
-                        "📄 <b>Downloading PDF...</b>",
+                        t("q_downloading", lang),
                     )
 
-                    telegram_file = await bot.get_file(file_id)
+                    if kind == "photo":
+                        for file_id in item["file_ids"]:
+                            tmp_paths.append(
+                                await _download_to_temp(
+                                    bot,
+                                    file_id,
+                                    ".jpg",
+                                )
+                            )
 
-                    downloaded_file = await bot.download_file(
-                        telegram_file.file_path
-                    )
-
-                    with tempfile.NamedTemporaryFile(
-                        delete=False,
-                        suffix=".pdf",
-                    ) as tmp:
-                        tmp.write(downloaded_file.read())
-                        tmp_path = tmp.name
-
-                    await safe_edit(
-                        bot,
-                        chat_id,
-                        status_id,
-                        "🔍 <b>Extracting PDF text...</b>",
-                    )
-
-                    text = await extract_text_async(tmp_path)
-
-                    if not text or not text.strip():
-                        raise ValueError(
-                            "No readable text was found in this PDF."
+                        await safe_edit(
+                            bot,
+                            chat_id,
+                            status_id,
+                            t("q_reading_photo", lang),
                         )
 
+                        text = await extract_images_text_async(
+                            tmp_paths
+                        )
+
+                        if (
+                            not text
+                            or len(text.strip()) < MIN_IMAGE_TEXT_LENGTH
+                        ):
+                            raise UnreadableImageError(
+                                "Not enough OCR text in image(s)."
+                            )
+
+                    else:
+                        tmp_paths.append(
+                            await _download_to_temp(
+                                bot,
+                                item["file_id"],
+                                ".pdf",
+                            )
+                        )
+
+                        await safe_edit(
+                            bot,
+                            chat_id,
+                            status_id,
+                            t("q_extracting", lang),
+                        )
+
+                        text = await extract_text_async(
+                            tmp_paths[0]
+                        )
+
+                        if not text or not text.strip():
+                            raise UnreadableFileError(
+                                "No readable text was found in this PDF."
+                            )
+
                     await safe_edit(
                         bot,
                         chat_id,
                         status_id,
-                        "🧠 <b>Analyzing load information...</b>",
+                        t("q_analyzing", lang),
                     )
+
+                    # --- Unchanged extraction + rendering pipeline ---
 
                     data = await smart_extract(text)
 
@@ -344,7 +559,7 @@ async def process_user_queue(
                         bot,
                         chat_id,
                         status_id,
-                        "📤 <b>Sending result...</b>",
+                        t("q_sending", lang),
                     )
 
                     await safe_send(
@@ -360,6 +575,20 @@ async def process_user_queue(
                         uid,
                     )
 
+                # Outside the processing slot: history, trial, referral.
+                try:
+                    await _after_success(
+                        bot,
+                        uid,
+                        item,
+                        data,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Post-processing steps failed for user %s",
+                        uid,
+                    )
+
             except asyncio.CancelledError:
                 logger.info(
                     "Worker was cancelled for user %s",
@@ -369,18 +598,23 @@ async def process_user_queue(
 
             except Exception as exc:
                 logger.exception(
-                    "PDF processing error for user %s",
+                    "File processing error for user %s",
                     uid,
                 )
+
+                # Never show raw technical errors to users.
+                if isinstance(exc, UnreadableImageError):
+                    error_text = t("err_photo_unreadable", lang)
+                elif isinstance(exc, UnreadableFileError):
+                    error_text = t("err_no_text", lang)
+                else:
+                    error_text = t("err_generic", lang)
 
                 try:
                     await safe_send(
                         bot,
                         chat_id=chat_id,
-                        text=(
-                            "⚠️ <b>Processing error</b>\n\n"
-                            f"<code>{str(exc)}</code>"
-                        ),
+                        text=error_text,
                         reply_to_message_id=reply_id,
                         parse_mode=ParseMode.HTML,
                     )
@@ -392,22 +626,26 @@ async def process_user_queue(
                     )
 
             finally:
+                if item.get("is_trial"):
+                    _release_trial_reservation(uid)
+
                 await safe_delete(
                     bot,
                     chat_id,
                     status_id,
                 )
 
-                if tmp_path and os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
+                for tmp_path in tmp_paths:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
 
-                    except Exception as exc:
-                        logger.warning(
-                            "Could not remove temporary PDF %s: %s",
-                            tmp_path,
-                            exc,
-                        )
+                        except Exception as exc:
+                            logger.warning(
+                                "Could not remove temporary file %s: %s",
+                                tmp_path,
+                                exc,
+                            )
 
                 queue.task_done()
 
@@ -424,58 +662,17 @@ async def process_user_queue(
 
 
 # ============================================================
-# PDF message handler
+# Queue helper (shared by PDFs and photos)
 # ============================================================
 
-@router.message(F.document.mime_type == "application/pdf")
-async def handle_pdf(
+async def _enqueue(
     message: types.Message,
     bot: Bot,
-):
-    if not message.from_user or not message.document:
-        return
-
+    item: Dict[str, Any],
+    is_trial: bool,
+    lang: str,
+) -> None:
     uid = message.from_user.id
-    media_group_id = message.media_group_id
-
-    is_allowed = await check_is_paid_user(uid)
-
-    if not is_allowed:
-        return await message.answer(
-            "🔒 <b>Premium Access Only</b>\n\n"
-            "Alice has entered <b>Fully Paid Mode</b>. "
-            "Free trials are no longer available.\n\n"
-            "To process Rate Confirmations, please subscribe "
-            "to a Pro plan. 💅\n\n"
-            "Use /plans to get instant access.",
-            parse_mode=ParseMode.HTML,
-        )
-
-    # Limit the number of PDFs sent inside one Telegram album.
-    if media_group_id:
-        media_group_tracker[media_group_id] = (
-            media_group_tracker.get(media_group_id, 0) + 1
-        )
-
-        current_count = media_group_tracker[media_group_id]
-
-        if current_count > MEDIA_GROUP_LIMIT:
-            if current_count == MEDIA_GROUP_LIMIT + 1:
-                await message.reply(
-                    "💅 Maximum 5 PDFs can be sent at once. "
-                    "The remaining files were ignored.",
-                    parse_mode=ParseMode.HTML,
-                )
-
-            return
-
-        # Create only one cleanup task per media group.
-        if media_group_id not in media_group_cleanup_tasks:
-            media_group_cleanup_tasks[media_group_id] = (
-                asyncio.create_task(
-                    _cleanup_media_group(media_group_id)
-                )
-            )
 
     if uid not in user_queues:
         user_queues[uid] = asyncio.Queue()
@@ -495,27 +692,44 @@ async def handle_pdf(
         1 if worker_is_active else 0
     )
 
-    status_text = "👀 <b>Queued — Pro Access</b>"
+    status_text = t(
+        "q_queued_trial" if is_trial else "q_queued_pro",
+        lang,
+    )
 
     if queue_position > 0:
-        status_text += (
-            f"\n📥 <i>Queue position: "
-            f"{queue_position + 1}</i>"
+        status_text += t(
+            "q_position",
+            lang,
+            position=queue_position + 1,
         )
 
-    status_message = await message.reply(
-        status_text,
-        parse_mode=ParseMode.HTML,
-    )
+    try:
+        status_message = await message.reply(
+            status_text,
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        if is_trial:
+            _release_trial_reservation(uid)
+        raise
 
-    await queue.put(
+    item.update(
         {
             "chat_id": message.chat.id,
-            "file_id": message.document.file_id,
             "status_msg_id": status_message.message_id,
             "reply_to_id": message.message_id,
+            "lang": lang,
+            "is_trial": is_trial,
+            "display_name": (
+                message.from_user.full_name
+                or message.from_user.username
+                or ""
+            ),
         }
     )
+
+    await queue.put(item)
 
     if (
         uid not in user_workers
@@ -524,6 +738,214 @@ async def handle_pdf(
         user_workers[uid] = asyncio.create_task(
             process_user_queue(uid, bot)
         )
+
+
+# ============================================================
+# PDF message handler
+# ============================================================
+
+@router.message(F.document.mime_type == "application/pdf")
+async def handle_pdf(
+    message: types.Message,
+    bot: Bot,
+):
+    if not message.from_user or not message.document:
+        return
+
+    media_group_id = message.media_group_id
+    lang = await lang_for(message)
+
+    # Limit the number of PDFs sent inside one Telegram album.
+    if media_group_id:
+        media_group_tracker[media_group_id] = (
+            media_group_tracker.get(media_group_id, 0) + 1
+        )
+
+        current_count = media_group_tracker[media_group_id]
+
+        # Create only one cleanup task per media group.
+        if media_group_id not in media_group_cleanup_tasks:
+            media_group_cleanup_tasks[media_group_id] = (
+                asyncio.create_task(
+                    _cleanup_media_group(media_group_id)
+                )
+            )
+
+        if current_count > MEDIA_GROUP_LIMIT:
+            if current_count == MEDIA_GROUP_LIMIT + 1:
+                await message.reply(
+                    t("album_limit", lang, limit=MEDIA_GROUP_LIMIT),
+                    parse_mode=ParseMode.HTML,
+                )
+
+            return
+
+    is_trial = await _reserve_access(message, lang)
+
+    if is_trial is None:
+        return
+
+    await _enqueue(
+        message,
+        bot,
+        {
+            "kind": "pdf",
+            "file_id": message.document.file_id,
+        },
+        is_trial,
+        lang,
+    )
+
+
+# ============================================================
+# Photo / screenshot handler
+# ============================================================
+
+# Screenshots of ONE Rate Confirmation sent together as an album are
+# read as one document (like pages of a PDF).
+MAX_IMAGES_PER_RC = 6
+ALBUM_COLLECT_SECONDS = 1.5
+
+photo_albums: Dict[str, Dict[str, Any]] = {}
+ignored_photo_albums: Set[str] = set()
+
+
+def _image_file_id(message: types.Message) -> Optional[str]:
+    if message.photo:
+        # The last size is the largest one.
+        return message.photo[-1].file_id
+
+    if (
+        message.document
+        and (message.document.mime_type or "").startswith("image/")
+    ):
+        return message.document.file_id
+
+    return None
+
+
+async def _image_allowed_in_chat(
+    message: types.Message,
+    bot: Bot,
+) -> bool:
+    """
+    Private chats: every photo is treated as an RC.
+    Groups: only when Alice is mentioned in the caption, because groups
+    share many photos that are not Rate Confirmations.
+    """
+    if message.chat.type == ChatType.PRIVATE:
+        return True
+
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return False
+
+    me = await bot.me()
+    username = (me.username or "").lower()
+    caption = (message.caption or "").lower()
+
+    return bool(username and f"@{username}" in caption)
+
+
+async def _flush_photo_album(
+    media_group_id: str,
+    bot: Bot,
+) -> None:
+    await asyncio.sleep(ALBUM_COLLECT_SECONDS)
+
+    album = photo_albums.pop(media_group_id, None)
+
+    if not album:
+        return
+
+    message: types.Message = album["message"]
+    lang: str = album["lang"]
+
+    try:
+        is_trial = await _reserve_access(message, lang)
+
+        if is_trial is None:
+            return
+
+        await _enqueue(
+            message,
+            bot,
+            {
+                "kind": "photo",
+                "file_ids": album["file_ids"][:MAX_IMAGES_PER_RC],
+            },
+            is_trial,
+            lang,
+        )
+
+    except Exception:
+        logger.exception(
+            "Could not queue photo album %s.",
+            media_group_id,
+        )
+
+
+@router.message(F.photo)
+@router.message(F.document.mime_type.startswith("image/"))
+async def handle_photo(
+    message: types.Message,
+    bot: Bot,
+):
+    if not message.from_user:
+        return
+
+    file_id = _image_file_id(message)
+
+    if not file_id:
+        return
+
+    media_group_id = message.media_group_id
+
+    if media_group_id and media_group_id in ignored_photo_albums:
+        return
+
+    if media_group_id and media_group_id in photo_albums:
+        photo_albums[media_group_id]["file_ids"].append(file_id)
+        return
+
+    if not await _image_allowed_in_chat(message, bot):
+        if media_group_id:
+            ignored_photo_albums.add(media_group_id)
+            asyncio.get_running_loop().call_later(
+                120,
+                ignored_photo_albums.discard,
+                media_group_id,
+            )
+        return
+
+    lang = await lang_for(message)
+
+    if media_group_id:
+        photo_albums[media_group_id] = {
+            "message": message,
+            "lang": lang,
+            "file_ids": [file_id],
+        }
+
+        asyncio.create_task(
+            _flush_photo_album(media_group_id, bot)
+        )
+        return
+
+    is_trial = await _reserve_access(message, lang)
+
+    if is_trial is None:
+        return
+
+    await _enqueue(
+        message,
+        bot,
+        {
+            "kind": "photo",
+            "file_ids": [file_id],
+        },
+        is_trial,
+        lang,
+    )
 
 
 # ============================================================

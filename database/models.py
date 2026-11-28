@@ -6,10 +6,12 @@ from sqlalchemy import (
     Column,
     Date,
     DateTime,
+    Float,
     Index,
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 
 from .connection import Base
@@ -39,6 +41,32 @@ class User(Base):
         default=datetime.utcnow,
         nullable=False,
     )
+
+    # --- Growth features (all additive, safe for old databases) ---
+
+    # Interface language: "en", "ru", "uz". None = auto from Telegram.
+    language = Column(String(8), nullable=True)
+
+    # Free trial: number of free Rate Confirmations already used.
+    free_rcs_used = Column(Integer, default=0)
+
+    # Referral program.
+    referred_by = Column(BigInteger, nullable=True)
+    referral_rewarded = Column(Boolean, default=False)
+
+    # Activity / conversion tracking.
+    last_active_at = Column(DateTime, nullable=True)
+    first_paid_at = Column(DateTime, nullable=True)
+
+    # Reminder bookkeeping. Each field stores the expiry date the
+    # reminder was sent for, so a renewal automatically re-arms it.
+    reminder_3d_sent_for = Column(DateTime, nullable=True)
+    reminder_1d_sent_for = Column(DateTime, nullable=True)
+    winback_sent_for = Column(DateTime, nullable=True)
+
+    # Weekly earnings summary (Monday message).
+    weekly_summary_enabled = Column(Boolean, default=True)
+    last_summary_sent = Column(Date, nullable=True)
 
     def __repr__(self):
         status = "PRO" if self.is_pro else "FREE"
@@ -115,3 +143,95 @@ class ChatMessage(Base):
             f"<ChatMessage user={self.tg_user_id} "
             f"chat={self.chat_id} role={self.role}>"
         )
+
+
+class LoadRecord(Base):
+    """
+    Short summary of one processed Rate Confirmation.
+
+    Used only for /history, the weekly summary and CSV export.
+    The PDF itself and its full text are never stored.
+    """
+
+    __tablename__ = "load_records"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tg_user_id = Column(BigInteger, nullable=False, index=True)
+
+    broker = Column(String(255), nullable=True)
+    load_number = Column(String(128), nullable=True)
+
+    pickup_location = Column(String(255), nullable=True)
+    pickup_time = Column(String(128), nullable=True)
+    delivery_location = Column(String(255), nullable=True)
+    delivery_time = Column(String(128), nullable=True)
+    stops_count = Column(Integer, default=0)
+
+    rate = Column(Float, nullable=True)
+    total_miles = Column(Float, nullable=True)
+    weight = Column(String(64), nullable=True)
+
+    # "pdf" or "photo"
+    source = Column(String(16), default="pdf")
+
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_load_records_user_created",
+            "tg_user_id",
+            "created_at",
+        ),
+    )
+
+
+class Payment(Base):
+    """
+    Revenue log. One row per Stars payment or manual activation.
+    """
+
+    __tablename__ = "payments"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tg_user_id = Column(BigInteger, nullable=False, index=True)
+
+    # Stars amount for XTR payments, 0 for manual activations.
+    amount = Column(Integer, default=0)
+
+    # "XTR" (Telegram Stars) or "MANUAL" (admin activation).
+    currency = Column(String(16), nullable=False)
+
+    days = Column(Integer, default=30)
+    charge_id = Column(String(255), nullable=True)
+
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False,
+        index=True,
+    )
+
+
+class UserActivity(Base):
+    """
+    One row per user per active day (for DAU / WAU stats).
+    """
+
+    __tablename__ = "user_activity"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tg_user_id = Column(BigInteger, nullable=False)
+    day = Column(Date, nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "tg_user_id",
+            "day",
+            name="uq_user_activity_user_day",
+        ),
+    )

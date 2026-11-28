@@ -143,3 +143,28 @@ for raw_admin_id in os.getenv("ADMIN_IDS", "").split(","):
             f"Warning: Invalid ADMIN_IDS value ignored: "
             f"{raw_admin_id!r}"
         )
+
+
+# ============================================================
+# Growth features
+# ============================================================
+
+# Number of free Rate Confirmations every new account can process.
+FREE_TRIAL_RCS = get_positive_int(
+    "FREE_TRIAL_RCS",
+    3,
+)
+
+# Pro days given to BOTH the inviter and the invited driver after the
+# invited driver successfully processes their first Rate Confirmation.
+REFERRAL_BONUS_DAYS = get_positive_int(
+    "REFERRAL_BONUS_DAYS",
+    7,
+)
+
+# Hour (UTC) on Monday when the weekly earnings summary is sent.
+# 14:00 UTC = 9:00 / 10:00 US Eastern time.
+WEEKLY_SUMMARY_HOUR_UTC = get_positive_int(
+    "WEEKLY_SUMMARY_HOUR_UTC",
+    14,
+)

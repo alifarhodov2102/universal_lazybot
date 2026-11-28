@@ -1,0 +1,42 @@
+# Update notes: growth update
+
+## Not changed (on purpose)
+- `services/extractor.py`: no changes at all
+- The PDF text / OCR code in `pdf_engine.py` (image OCR was only added at the end of the file)
+- The template-learning prompt in `/set_template`
+- The `smart_extract → render_result → send` pipeline and the RC output format
+- Stars payment validation and activation logic
+
+## Fixed
+1. **Security**: custom templates are now rendered in Jinja's sandbox. Before, a crafted template could read server secrets (BOT_TOKEN, API keys, DATABASE_URL). Normal templates give exactly the same output (tested).
+2. Raw technical errors are no longer shown to users. They get a friendly message, and the details stay in the logs.
+3. `database/connection.py` now converts `postgres://` URLs like `config.py` already did.
+4. Admin buttons now check admin rights on every step.
+5. Group chat no longer calls Telegram `getMe` on every message.
+6. Manual Pro activation from the admin panel used to reset the expiry to "30 days from today", so a user who paid early lost their remaining days. It now extends from the current expiry, like Stars payments do. The admin panel now has **+7 / +30 / +60 / +90 days** buttons.
+
+## Tests
+`BOT_TOKEN=test python tests/test_core.py` (or `pytest tests`) checks translations, template security, history math, CSV and Alice's text filter.
+
+## Added
+Free trial (3 RCs), referrals, photos and screenshots, load history, `/week`, CSV export, expiry reminders, win-back message, Monday summary, EN/RU/UZ menus, Telegram command menu, admin stats, and a new human-style Alice with a new creator answer.
+
+A free RC is only counted after the result is delivered. Failed files never use up the trial.
+
+## Test after deploying (5 minutes)
+1. Check the logs at startup: `Growth columns are up to date.` and `Bot command menu updated`.
+2. Send a PDF you already know from a **Pro** account. The output must look exactly like before.
+3. Send the same PDF with a custom template. Again, it must look exactly like before.
+4. From a second (non-Pro) Telegram account: `/start` shows "3 free RCs". Send an RC, and it shows "1 of 3 used".
+5. Send a screenshot of an RC, then 2 screenshots as one album.
+6. `/history`, `/week`, `/export`
+7. `/invite` from account A, open the link with a **new** account B, and process one RC with B. Both should get 7 days of Pro.
+8. `/settings` → Language → Русский / O‘zbekcha
+9. Chat: "who made you?", "are you a bot?", and a normal casual message.
+10. `/admin_panel` → Stats
+
+## Notes
+- Photos in **groups** are only processed when the caption mentions the bot (groups share many unrelated photos). In private chats every photo is processed.
+- Revenue and DAU stats start counting from this update.
+- Existing free users also get the 3 free RCs, which works as a win-back.
+- To change the trial size or bonus days, set `FREE_TRIAL_RCS` or `REFERRAL_BONUS_DAYS` on Railway.

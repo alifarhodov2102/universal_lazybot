@@ -26,9 +26,11 @@ from handlers import (
     start,
     settings,
     chat,
+    growth,
     processor,
 )
 from utils.middlewares import (
+    ActivityMiddleware,
     SubscriptionMiddleware,
     ThrottlingMiddleware,
 )
@@ -54,6 +56,10 @@ logger = logging.getLogger("LazyAlice")
 # ============================================================
 
 chat_memory_cleanup_task: Optional[
+    asyncio.Task
+] = None
+
+growth_scheduler_task: Optional[
     asyncio.Task
 ] = None
 
@@ -137,6 +143,79 @@ async def synchronize_database_columns() -> None:
             )
 
 
+# Columns added by the growth update (trial, referrals, reminders...).
+# Format: column name -> (PostgreSQL type, SQLite type)
+GROWTH_USER_COLUMNS = {
+    "language": ("VARCHAR(8)", "VARCHAR(8)"),
+    "free_rcs_used": ("INTEGER DEFAULT 0", "INTEGER DEFAULT 0"),
+    "referred_by": ("BIGINT", "BIGINT"),
+    "referral_rewarded": ("BOOLEAN DEFAULT FALSE", "BOOLEAN DEFAULT 0"),
+    "last_active_at": ("TIMESTAMP", "DATETIME"),
+    "first_paid_at": ("TIMESTAMP", "DATETIME"),
+    "reminder_3d_sent_for": ("TIMESTAMP", "DATETIME"),
+    "reminder_1d_sent_for": ("TIMESTAMP", "DATETIME"),
+    "winback_sent_for": ("TIMESTAMP", "DATETIME"),
+    "weekly_summary_enabled": ("BOOLEAN DEFAULT TRUE", "BOOLEAN DEFAULT 1"),
+    "last_summary_sent": ("DATE", "DATE"),
+}
+
+
+async def add_growth_columns() -> None:
+    """
+    Add the new users-table columns to an existing database.
+
+    Additive only: every column is checked first and only missing
+    columns are added. Existing users, Pro status, expiry dates and
+    templates are never modified. Works for PostgreSQL and SQLite.
+    """
+    from sqlalchemy import inspect as sa_inspect
+
+    from database.connection import engine
+
+    try:
+        async with engine.begin() as conn:
+            dialect_name = conn.dialect.name
+
+            existing_columns = await conn.run_sync(
+                lambda sync_conn: {
+                    column["name"]
+                    for column in sa_inspect(sync_conn).get_columns("users")
+                }
+            )
+
+            for column_name, (pg_type, sqlite_type) in (
+                GROWTH_USER_COLUMNS.items()
+            ):
+                if column_name in existing_columns:
+                    continue
+
+                column_type = (
+                    pg_type
+                    if dialect_name == "postgresql"
+                    else sqlite_type
+                )
+
+                await conn.execute(
+                    text(
+                        f"ALTER TABLE users ADD COLUMN "
+                        f"{column_name} {column_type}"
+                    )
+                )
+
+                logger.info(
+                    "Added users.%s column.",
+                    column_name,
+                )
+
+        logger.info("Growth columns are up to date.")
+
+    except Exception:
+        logger.exception(
+            "Growth column migration failed. "
+            "The bot will continue, but new features may not work."
+        )
+
+
 # ============================================================
 # Telegram webhook cleanup
 # ============================================================
@@ -210,6 +289,7 @@ async def on_startup(
     bot: Bot,
 ) -> None:
     global chat_memory_cleanup_task
+    global growth_scheduler_task
 
     logger.info(
         "Starting Lazy Alice."
@@ -220,6 +300,9 @@ async def on_startup(
     await init_db()
 
     await synchronize_database_columns()
+
+    # New columns for trial / referrals / reminders (additive only).
+    await add_growth_columns()
 
     # Remove any stale memory left from an older deployment and then
     # keep cleaning expired chat rows every hour.
@@ -232,6 +315,14 @@ async def on_startup(
     logger.info(
         "24-hour conversation memory is active."
     )
+
+    # Renewal reminders, win-back message and Monday weekly summary.
+    growth_scheduler_task = asyncio.create_task(
+        growth.growth_scheduler_loop(bot)
+    )
+
+    # Telegram "Menu" button commands in English, Russian and Uzbek.
+    await growth.setup_bot_commands(bot)
 
     database_type = (
         "PostgreSQL"
@@ -268,6 +359,17 @@ async def on_shutdown(
     bot: Bot,
 ) -> None:
     global chat_memory_cleanup_task
+    global growth_scheduler_task
+
+    if growth_scheduler_task:
+        growth_scheduler_task.cancel()
+
+        with suppress(
+            asyncio.CancelledError
+        ):
+            await growth_scheduler_task
+
+        growth_scheduler_task = None
 
     logger.info(
         "Lazy Alice is shutting down."
@@ -316,6 +418,17 @@ async def main() -> None:
     # Middlewares
     # --------------------------------------------------------
 
+    # Activity is recorded before throttling so DAU stats are complete.
+    activity_middleware = ActivityMiddleware()
+
+    dispatcher.message.middleware(
+        activity_middleware
+    )
+
+    dispatcher.callback_query.middleware(
+        activity_middleware
+    )
+
     dispatcher.message.middleware(
         ThrottlingMiddleware()
     )
@@ -342,6 +455,10 @@ async def main() -> None:
 
     dispatcher.include_router(
         settings.router
+    )
+
+    dispatcher.include_router(
+        growth.router
     )
 
     dispatcher.include_router(

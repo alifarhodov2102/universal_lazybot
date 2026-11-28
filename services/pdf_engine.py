@@ -253,3 +253,87 @@ async def extract_text_async(pdf_path: str) -> str:
     )
 
     return digital_text
+
+
+# ============================================================
+# Photos and screenshots of Rate Confirmations
+# ============================================================
+
+# Screenshots from phones are often small. Upscaling them before OCR
+# noticeably improves Tesseract accuracy on small text.
+IMAGE_MIN_OCR_WIDTH = 1800
+IMAGE_MAX_OCR_WIDTH = 4000
+
+
+def extract_image_text_sync(image_path: str) -> str:
+    """
+    OCR one photo or screenshot. Uses the same Tesseract settings as
+    scanned PDFs (--psm 6).
+    """
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(image_path) as original:
+            image = ImageOps.exif_transpose(original)
+            image = image.convert("L")
+
+            width, height = image.size
+
+            if 0 < width < IMAGE_MIN_OCR_WIDTH:
+                scale = min(
+                    IMAGE_MIN_OCR_WIDTH / width,
+                    3.0,
+                )
+                image = image.resize(
+                    (int(width * scale), int(height * scale)),
+                    Image.LANCZOS,
+                )
+
+            elif width > IMAGE_MAX_OCR_WIDTH:
+                scale = IMAGE_MAX_OCR_WIDTH / width
+                image = image.resize(
+                    (int(width * scale), int(height * scale)),
+                    Image.LANCZOS,
+                )
+
+            try:
+                text = pytesseract.image_to_string(
+                    image,
+                    config="--psm 6",
+                )
+            finally:
+                image.close()
+
+        return (text or "").strip()
+
+    except Exception:
+        logger.exception(
+            "OCR failed for image %s.",
+            image_path,
+        )
+        return ""
+
+
+async def extract_images_text_async(image_paths: list) -> str:
+    """
+    OCR several screenshots of the same RC (an album) in order and
+    join them into one text, like pages of one PDF.
+    """
+    extracted_pages = []
+
+    async with OCR_SEMAPHORE:
+        for image_path in image_paths:
+            page_text = await asyncio.to_thread(
+                extract_image_text_sync,
+                image_path,
+            )
+
+            if page_text:
+                extracted_pages.append(page_text)
+
+    logger.info(
+        "Image OCR finished for %s image(s).",
+        len(image_paths),
+    )
+
+    return "\n".join(extracted_pages).strip()

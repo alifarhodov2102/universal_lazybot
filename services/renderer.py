@@ -2,7 +2,15 @@ import html
 import re
 from typing import Any, Dict, List, Optional
 
-from jinja2 import Template, exceptions
+from jinja2 import exceptions
+from jinja2.sandbox import SandboxedEnvironment
+
+
+# Custom templates come from user input (via the AI template learner),
+# so they are rendered in Jinja's sandbox. Normal templates render
+# exactly as before; only access to Python internals (which could
+# read server secrets) is blocked and raises a TemplateError.
+_TEMPLATE_ENV = SandboxedEnvironment()
 
 
 # ============================================================
@@ -774,7 +782,7 @@ def render_result(
     )
 
     try:
-        template = Template(
+        template = _TEMPLATE_ENV.from_string(
             template_string
         )
 

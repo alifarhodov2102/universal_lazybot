@@ -13,7 +13,9 @@ from aiogram.types import (
 from sqlalchemy import select
 
 from database.connection import AsyncSessionLocal
-from database.models import User
+from config import FREE_TRIAL_RCS, REFERRAL_BONUS_DAYS
+from database.models import Payment, User
+from utils.i18n import lang_for, t
 
 
 logger = logging.getLogger("LazyAlice.Billing")
@@ -53,21 +55,19 @@ def _normalize_datetime(
 @router.message(Command("plans"))
 async def show_plans(
     message: types.Message,
+    lang: Optional[str] = None,
 ) -> None:
-    plan_details = (
-        "✨ <b>Alice's Premium Access</b> ✨\n\n"
-        "⭐ <b>Telegram Stars:</b> 150 Stars / 30 days\n"
-        "💳 <b>Manual card payment:</b> $3 / 30 days\n\n"
-        "✅ <b>Unlimited</b> Rate Confirmation extractions\n"
-        "✅ AI-learned custom templates\n"
-        "✅ Full OCR for images and scanned PDFs\n"
-        "✅ Reefer temperature extraction\n"
-        "✅ Priority AI analysis\n\n"
-        "💳 <b>Manual Card Payment:</b>\n"
-        "<code>5614682203258662</code>\n\n"
-        "👤 <b>Name on card:</b> Ali Farhodov\n\n"
-        "⚠️ <i>For manual activation, send the payment "
-        "receipt to @lazyalice_admin.</i>"
+    # When opened from a button, the caller passes the user's language
+    # (message.from_user is the bot in that case).
+    if lang is None:
+        lang = await lang_for(message)
+
+    plan_details = t(
+        "plans_text",
+        lang,
+        stars=PRO_PLAN_PRICE_STARS,
+        days=PRO_PLAN_DAYS,
+        ref_days=REFERRAL_BONUS_DAYS,
     )
 
     await message.answer(
@@ -77,7 +77,7 @@ async def show_plans(
 
     prices = [
         LabeledPrice(
-            label="Pro Plan — 30 days",
+            label=t("invoice_label", lang, days=PRO_PLAN_DAYS),
             amount=PRO_PLAN_PRICE_STARS,
         )
     ]
@@ -86,13 +86,17 @@ async def show_plans(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✨ Pay with 150 Stars",
+                    text=t(
+                        "btn_pay_stars",
+                        lang,
+                        stars=PRO_PLAN_PRICE_STARS,
+                    ),
                     pay=True,
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="📩 Send Receipt to Admin",
+                    text=t("btn_send_receipt", lang),
                     url="https://t.me/lazyalice_admin",
                 )
             ],
@@ -100,10 +104,8 @@ async def show_plans(
     )
 
     await message.answer_invoice(
-        title="Lazy Alice Pro Access",
-        description=(
-            "30 days of unlimited Rate Confirmation processing."
-        ),
+        title=t("invoice_title", lang),
+        description=t("invoice_desc", lang, days=PRO_PLAN_DAYS),
         payload=PRO_PLAN_PAYLOAD,
 
         # Empty provider token is used by aiogram for Stars.
@@ -187,6 +189,7 @@ async def on_successful_payment(
         return
 
     tg_id = message.from_user.id
+    lang = await lang_for(message)
 
     logger.info(
         "Successful Stars payment received: "
@@ -216,10 +219,7 @@ async def on_successful_payment(
         )
 
         await message.answer(
-            "⚠️ <b>Payment verification problem</b>\n\n"
-            "Your payment reached the bot, but the invoice information "
-            "did not match the Pro plan.\n\n"
-            "Please contact @lazyalice_admin.",
+            t("pay_verify_problem", lang),
             parse_mode="HTML",
         )
 
@@ -301,22 +301,27 @@ async def on_successful_payment(
         )
 
         await message.answer(
-            "⚠️ <b>Your payment was successful, but automatic "
-            "activation failed.</b>\n\n"
-            "Your payment information has been recorded in the bot logs.\n"
-            "Please contact @lazyalice_admin for activation.",
+            t("pay_activation_failed", lang),
             parse_mode="HTML",
         )
 
         return
 
-    success_text = (
-        "❤️ <b>Payment successful!</b>\n\n"
-        "Your Pro subscription is now active.\n\n"
-        f"⭐ Paid: <b>{payment.total_amount} Stars</b>\n"
-        f"📅 Valid until: "
-        f"<b>{expire_at.strftime('%d.%m.%Y')}</b>\n\n"
-        "You can now send a Rate Confirmation PDF."
+    # Revenue log for admin stats. Separate from activation on purpose:
+    # a logging problem must never undo a successful activation.
+    await record_payment(
+        tg_id,
+        amount=payment.total_amount,
+        currency="XTR",
+        days=PRO_PLAN_DAYS,
+        charge_id=payment.telegram_payment_charge_id,
+    )
+
+    success_text = t(
+        "pay_success",
+        lang,
+        amount=payment.total_amount,
+        expiry=expire_at.strftime("%d.%m.%Y"),
     )
 
     await message.answer(
@@ -338,6 +343,7 @@ async def check_status(
 
     tg_id = message.from_user.id
     now = datetime.utcnow()
+    lang = await lang_for(message)
 
     async with AsyncSessionLocal() as session:
         result = await session.execute(
@@ -350,8 +356,7 @@ async def check_status(
 
         if not user:
             await message.answer(
-                "No account was found.\n\n"
-                "Use /start first.",
+                t("status_none", lang),
                 parse_mode="HTML",
             )
             return
@@ -365,11 +370,10 @@ async def check_status(
             and expiry
             and expiry > now
         ):
-            status = (
-                "✅ <b>Pro Active</b>\n"
-                f"Valid until: "
-                f"<b>{expiry.strftime('%d.%m.%Y')}</b>\n"
-                "Access: <b>Unlimited Rate Confirmations</b>"
+            status = t(
+                "status_pro",
+                lang,
+                expiry=expiry.strftime("%d.%m.%Y"),
             )
 
         elif (
@@ -380,19 +384,65 @@ async def check_status(
             user.is_pro = False
             await session.commit()
 
-            status = (
-                "🚫 <b>Subscription Expired</b>\n"
-                "Use /plans to renew your Pro access."
-            )
+            status = t("status_expired", lang)
 
         else:
-            status = (
-                "🆓 <b>Free Account</b>\n"
-                "A Pro subscription is required to process PDFs.\n\n"
-                "Use /plans to subscribe."
+            status = t(
+                "status_free",
+                lang,
+                left=max(
+                    FREE_TRIAL_RCS - int(user.free_rcs_used or 0),
+                    0,
+                ),
+                total=FREE_TRIAL_RCS,
             )
 
     await message.answer(
-        f"❤️ <b>Current Status</b>\n\n{status}",
+        t("status_header", lang) + status,
         parse_mode="HTML",
     )
+
+
+# ============================================================
+# Revenue log
+# ============================================================
+
+async def record_payment(
+    tg_id: int,
+    amount: int,
+    currency: str,
+    days: int,
+    charge_id: Optional[str] = None,
+) -> None:
+    """
+    Store one payment / manual activation for admin revenue stats and
+    remember when the user paid for the first time (trial conversion).
+    Never raises.
+    """
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add(
+                Payment(
+                    tg_user_id=tg_id,
+                    amount=int(amount or 0),
+                    currency=currency,
+                    days=days,
+                    charge_id=charge_id,
+                )
+            )
+
+            result = await session.execute(
+                select(User).where(User.tg_id == tg_id)
+            )
+            user = result.scalar_one_or_none()
+
+            if user is not None and user.first_paid_at is None:
+                user.first_paid_at = datetime.utcnow()
+
+            await session.commit()
+
+    except Exception:
+        logger.exception(
+            "Could not record payment for user %s.",
+            tg_id,
+        )

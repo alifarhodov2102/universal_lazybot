@@ -3,7 +3,7 @@ import logging
 from datetime import date, datetime
 
 from aiogram import Router, types, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandObject, CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.enums import ParseMode
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -12,7 +12,9 @@ from sqlalchemy import select, update
 from database.models import User
 from database.connection import AsyncSessionLocal
 from utils.states import TemplateStates
+from config import FREE_TRIAL_RCS, REFERRAL_BONUS_DAYS
 from services.extractor import extract_template_structure
+from utils.i18n import lang_for, t
 
 
 router = Router()
@@ -23,35 +25,7 @@ logger = logging.getLogger("LazyAlice.Start")
 # Privacy policy
 # ============================================================
 
-PRIVACY_TEXT = (
-    "🔒 <b>Lazy Alice Privacy & Data Policy</b>\n\n"
-
-    "1. <b>Rate Confirmation Data:</b> "
-    "We do not keep the content of your Rate Confirmations as part "
-    "of your account. Extracted document data is used to process your "
-    "request and is not added to Alice's chat memory.\n\n"
-
-    "2. <b>Temporary PDF Processing:</b> "
-    "PDF files are used only while Alice processes your request "
-    "and are removed from temporary processing storage afterward.\n\n"
-
-    "3. <b>24-Hour Chat Memory:</b> "
-    "Normal text conversations with Alice may be temporarily stored "
-    "for up to 24 hours so Alice can understand follow-up messages "
-    "and continue the conversation naturally. Messages older than "
-    "24 hours are automatically deleted.\n\n"
-
-    "4. <b>Security:</b> "
-    "Your load data is never sold. "
-    "Your Telegram ID is used for account, subscription, settings, "
-    "usage management, and temporary conversation memory.\n\n"
-
-    "5. <b>AI Processing:</b> "
-    "Alice uses an external AI service to analyze requests and "
-    "generate responses.\n\n"
-
-    "<i>By using Alice, you agree to these terms.</i> 💅🥱"
-)
+PRIVACY_TEXT = t("privacy_text", "en")
 
 
 # ============================================================
@@ -115,14 +89,32 @@ async def _get_or_create_user(
 @router.message(CommandStart())
 async def cmd_start(
     message: types.Message,
+    command: CommandObject = None,
 ):
     """
     Alice greets the user and checks subscription status.
+
+    Invite links look like: https://t.me/<bot>?start=ref_<telegram_id>
     """
     if not message.from_user:
         return
 
     tg_id = message.from_user.id
+    lang = await lang_for(message)
+
+    referrer_id = None
+    start_args = (command.args or "").strip() if command else ""
+
+    if start_args.startswith("ref_"):
+        try:
+            referrer_id = int(start_args[4:])
+        except ValueError:
+            referrer_id = None
+
+    if referrer_id == tg_id:
+        referrer_id = None
+
+    joined_by_referral = False
 
     full_name = html.escape(
         message.from_user.full_name or "there",
@@ -130,7 +122,7 @@ async def cmd_start(
     )
 
     status_msg = await message.answer(
-        "⏳ <b>Checking your access...</b>",
+        t("start_checking", lang),
         parse_mode=ParseMode.HTML,
     )
 
@@ -150,12 +142,29 @@ async def cmd_start(
         # ----------------------------------------------------
 
         if not user:
+            # Referral only counts for brand-new users and only when
+            # the inviter really exists.
+            if referrer_id:
+                referrer_exists = await session.execute(
+                    select(User.id).where(
+                        User.tg_id == referrer_id
+                    )
+                )
+
+                if referrer_exists.scalar_one_or_none() is None:
+                    referrer_id = None
+
             user = User(
                 tg_id=tg_id,
                 username=message.from_user.username,
                 weekly_requests=0,
                 last_request_date=date.today(),
+                free_rcs_used=0,
+                referred_by=referrer_id,
+                referral_rewarded=False,
             )
+
+            joined_by_referral = bool(referrer_id)
 
             session.add(user)
 
@@ -202,27 +211,40 @@ async def cmd_start(
         # Welcome message
         # ----------------------------------------------------
 
+        free_used = int(user.free_rcs_used or 0)
+        free_left = max(FREE_TRIAL_RCS - free_used, 0)
+
         if is_pro:
-            welcome_text = (
-                f"❤️ <b>Welcome back, {full_name}!</b>\n\n"
+            welcome_text = t(
+                "welcome_pro",
+                lang,
+                name=full_name,
+                expiry=expiry.strftime("%d.%m.%Y"),
+            )
 
-                "Status: <b>Pro ✅ (Unlimited)</b>\n\n"
-
-                "Ready to work? Just drop the "
-                "<b>Rate Confirmation PDF</b> here. 🥱"
+        elif free_left > 0:
+            welcome_text = t(
+                "welcome_trial",
+                lang,
+                name=full_name,
+                left=free_left,
+                total=FREE_TRIAL_RCS,
+                ref_days=REFERRAL_BONUS_DAYS,
             )
 
         else:
-            welcome_text = (
-                f"👋 <b>Welcome to Lazy Alice, {full_name}!</b>\n\n"
+            welcome_text = t(
+                "welcome_no_trial",
+                lang,
+                name=full_name,
+                ref_days=REFERRAL_BONUS_DAYS,
+            )
 
-                "I turn messy US logistics Rate Confirmations "
-                "into clean, ready-to-send load messages.\n\n"
-
-                "⚠️ <b>Access Restricted</b>\n"
-                "Alice is currently in <b>Premium-Only Mode</b>.\n\n"
-
-                "Use /plans to activate your account. 💅"
+        if joined_by_referral:
+            welcome_text += "\n\n" + t(
+                "referral_welcome",
+                lang,
+                days=REFERRAL_BONUS_DAYS,
             )
 
         # ----------------------------------------------------
@@ -231,20 +253,38 @@ async def cmd_start(
 
         builder = InlineKeyboardBuilder()
 
-        builder.row(
-            types.InlineKeyboardButton(
-                text="🔒 Privacy Policy",
-                callback_data="view_privacy",
-            )
-        )
-
         if not is_pro:
             builder.row(
                 types.InlineKeyboardButton(
-                    text="✨ View Pro Plans",
+                    text=t("btn_plans", lang),
                     callback_data="view_plans",
                 )
             )
+
+        builder.row(
+            types.InlineKeyboardButton(
+                text=t("btn_invite", lang),
+                callback_data="view_invite",
+            )
+        )
+
+        builder.row(
+            types.InlineKeyboardButton(
+                text=t("btn_help", lang),
+                callback_data="view_help",
+            ),
+            types.InlineKeyboardButton(
+                text=t("btn_language", lang),
+                callback_data="view_language",
+            ),
+        )
+
+        builder.row(
+            types.InlineKeyboardButton(
+                text=t("btn_privacy", lang),
+                callback_data="view_privacy",
+            )
+        )
 
         await status_msg.edit_text(
             welcome_text,
@@ -265,7 +305,22 @@ async def callback_privacy(
 ):
     if callback.message:
         await callback.message.answer(
-            PRIVACY_TEXT,
+            t("privacy_text", await lang_for(callback)),
+            parse_mode=ParseMode.HTML,
+        )
+
+    await callback.answer()
+
+
+@router.callback_query(
+    F.data == "view_help"
+)
+async def callback_help(
+    callback: types.CallbackQuery,
+):
+    if callback.message:
+        await callback.message.answer(
+            t("help_text", await lang_for(callback)),
             parse_mode=ParseMode.HTML,
         )
 
@@ -285,7 +340,8 @@ async def callback_plans(
         from handlers.billing import show_plans
 
         await show_plans(
-            callback.message
+            callback.message,
+            lang=await lang_for(callback),
         )
 
     await callback.answer()
@@ -298,7 +354,7 @@ async def cmd_privacy(
     message: types.Message,
 ):
     await message.answer(
-        PRIVACY_TEXT,
+        t("privacy_text", await lang_for(message)),
         parse_mode=ParseMode.HTML,
     )
 
@@ -327,32 +383,18 @@ async def cmd_set_template(
     # Clear an unfinished previous setup first.
     await state.clear()
 
+    lang = await lang_for(message)
+
     builder = InlineKeyboardBuilder()
 
     builder.row(
         types.InlineKeyboardButton(
-            text="❌ Cancel Setup",
+            text=t("tpl_cancel_btn", lang),
             callback_data="cancel_template",
         )
     )
 
-    guide = (
-        "⚙️ <b>Teach Me Your Style!</b>\n\n"
-
-        "Paste one previous load message formatted exactly "
-        "the way you want Alice to send future loads.\n\n"
-
-        "Alice will learn the structure, spacing, emojis, "
-        "labels, and notes automatically.\n\n"
-
-        "🌡 <b>Reefer loads are automatic.</b>\n"
-        "You do not need to manually add temperature fields. "
-        "If the Rate Confirmation contains a real temperature "
-        "requirement, Alice will add it automatically. "
-        "Dry loads stay clean.\n\n"
-
-        "⚠️ <i>Your example must be at least 20 characters long.</i>"
-    )
+    guide = t("tpl_guide", lang)
 
     await message.answer(
         guide,
@@ -383,6 +425,7 @@ async def process_template(
         return
 
     example_text = message.text.strip()
+    lang = await lang_for(message)
 
     # --------------------------------------------------------
     # Validation
@@ -393,8 +436,7 @@ async def process_template(
         or example_text.startswith("/")
     ):
         await message.answer(
-            "🙄 I need a real example.\n\n"
-            "Paste a full formatted load message."
+            t("tpl_need_example", lang)
         )
 
         return
@@ -404,8 +446,7 @@ async def process_template(
     )
 
     status_msg = await message.answer(
-        "🧠 <b>Processing your template...</b>\n"
-        "<i>Alice is learning your style.</i> 💅",
+        t("tpl_processing", lang),
         parse_mode=ParseMode.HTML,
     )
 
@@ -498,14 +539,7 @@ async def process_template(
             await session.commit()
 
         await status_msg.edit_text(
-            "✅ <b>Template saved!</b>\n\n"
-
-            "Alice learned your format. "
-            "Future Rate Confirmations will follow your style.\n\n"
-
-            "🌡 Reefer temperature will appear automatically "
-            "when the load actually requires it.",
-
+            t("tpl_saved", lang),
             parse_mode=ParseMode.HTML,
         )
 
@@ -516,10 +550,7 @@ async def process_template(
         )
 
         await status_msg.edit_text(
-            "🙄 <b>Something went wrong.</b>\n\n"
-            "Your template was not changed. "
-            "Please try /set_template again.",
-
+            t("tpl_failed", lang),
             parse_mode=ParseMode.HTML,
         )
 
@@ -543,7 +574,7 @@ async def cancel_template(
     if callback.message:
         try:
             await callback.message.edit_text(
-                "🔄 <b>Template setup cancelled.</b>",
+                t("tpl_cancelled", await lang_for(callback)),
                 parse_mode=ParseMode.HTML,
             )
 
@@ -587,10 +618,11 @@ async def cmd_my_template(
             result.scalar_one_or_none()
         )
 
+    lang = await lang_for(message)
+
     if not current_template:
         await message.answer(
-            "📋 <b>Your Current Format</b>\n\n"
-            "You are using <b>Alice's Default Style</b>.",
+            t("tpl_current_default", lang),
             parse_mode=ParseMode.HTML,
         )
 
@@ -611,8 +643,7 @@ async def cmd_my_template(
         )
 
     await message.answer(
-        "📋 <b>Your Current Format:</b>\n\n"
-        f"<pre>{safe_template}</pre>",
+        t("tpl_current", lang, template=safe_template),
         parse_mode=ParseMode.HTML,
     )
 
@@ -648,8 +679,7 @@ async def cmd_reset_template(
         await session.commit()
 
     await message.answer(
-        "🔄 <b>Template reset!</b>\n\n"
-        "You're back to Alice's default format. 💅",
+        t("tpl_reset", await lang_for(message)),
         parse_mode=ParseMode.HTML,
     )
 
@@ -664,31 +694,7 @@ async def cmd_reset_template(
 async def cmd_help(
     message: types.Message,
 ):
-    help_text = (
-        "❓ <b>Lazy Alice Help</b>\n\n"
-
-        "📄 Send a Rate Confirmation PDF\n"
-        "Alice extracts the load and formats it for you.\n\n"
-
-        "⚙️ <b>Custom Format</b>\n"
-        "/set_template — Teach Alice your format\n"
-        "/my_template — View your active format\n"
-        "/reset_template — Return to default\n\n"
-
-        "🌡 <b>Reefer Loads</b>\n"
-        "Temperature information is detected automatically "
-        "when it is actually stated in the Rate Confirmation.\n\n"
-
-        "💬 <b>Follow-up Chat</b>\n"
-        "Alice remembers your recent conversation for up to 24 hours "
-        "so you can ask natural follow-up questions.\n\n"
-
-        "💎 <b>Account</b>\n"
-        "/plans — View Pro plans\n"
-        "/privacy — Privacy information\n\n"
-
-        "Support: @lazyalice_admin"
-    )
+    help_text = t("help_text", await lang_for(message))
 
     await message.answer(
         help_text,
