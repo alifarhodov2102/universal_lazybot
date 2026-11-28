@@ -9,7 +9,7 @@ Growth and retention features:
 /language        choose interface language
 
 Plus the background scheduler for renewal reminders, the win-back
-message and the Monday weekly summary.
+message, the Monday weekly summary and the daily cleanup of old data.
 """
 
 import asyncio
@@ -30,7 +30,7 @@ from urllib.parse import quote
 
 from config import REFERRAL_BONUS_DAYS, WEEKLY_SUMMARY_HOUR_UTC
 from database.connection import AsyncSessionLocal
-from database.models import LoadRecord, User
+from database.models import LoadRecord, User, UserActivity
 from services.accounts import (
     fmt_date,
     get_loads,
@@ -467,6 +467,11 @@ async def setup_bot_commands(bot: Bot) -> None:
 # ============================================================
 
 SCHEDULER_INTERVAL_SECONDS = 1800  # every 30 minutes
+
+# Automatic cleanup: load history is kept for 12 months, daily-activity
+# rows (used only for admin DAU/WAU stats) for 90 days.
+LOAD_HISTORY_KEEP_DAYS = 365
+ACTIVITY_KEEP_DAYS = 90
 SEND_PAUSE_SECONDS = 0.05  # ~20 messages/second, below Telegram limits
 
 
@@ -609,13 +614,57 @@ async def send_weekly_summaries(bot: Bot) -> None:
                 await session.commit()
 
 
+async def cleanup_old_records() -> None:
+    """
+    Delete load history older than 12 months and activity rows older
+    than 90 days, so the database does not grow forever.
+    """
+    now = datetime.utcnow()
+
+    async with AsyncSessionLocal() as session:
+        loads = await session.execute(
+            delete(LoadRecord).where(
+                LoadRecord.created_at
+                < now - timedelta(days=LOAD_HISTORY_KEEP_DAYS)
+            )
+        )
+        activity = await session.execute(
+            delete(UserActivity).where(
+                UserActivity.day
+                < (now - timedelta(days=ACTIVITY_KEEP_DAYS)).date()
+            )
+        )
+        await session.commit()
+
+    if loads.rowcount or activity.rowcount:
+        logger.info(
+            "Cleanup removed %s old load record(s) and %s activity row(s).",
+            loads.rowcount or 0,
+            activity.rowcount or 0,
+        )
+
+
 async def growth_scheduler_loop(bot: Bot) -> None:
     logger.info("Growth scheduler started (reminders + weekly summary).")
 
     # Give the bot a moment to finish starting up.
     await asyncio.sleep(60)
 
+    last_cleanup_day = None
+
     while True:
+        # Cleanup once a day.
+        today = datetime.utcnow().date()
+
+        if last_cleanup_day != today:
+            try:
+                await cleanup_old_records()
+                last_cleanup_day = today
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Old-record cleanup failed.")
+
         try:
             await send_expiry_reminders(bot)
         except asyncio.CancelledError:
