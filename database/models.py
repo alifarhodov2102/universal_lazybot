@@ -235,3 +235,48 @@ class UserActivity(Base):
             name="uq_user_activity_user_day",
         ),
     )
+
+
+class LoadMessage(Base):
+    """
+    A load result message Alice sent, kept for 7 days so the user can
+    fix it with /change. Stores the extracted values and the exact
+    template used, so the message can be rebuilt identically.
+    """
+
+    __tablename__ = "load_messages"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    chat_id = Column(BigInteger, nullable=False)
+    message_id = Column(BigInteger, nullable=False)
+
+    # The user who sent the RC (only they can change it).
+    tg_user_id = Column(BigInteger, nullable=False, index=True)
+
+    # Extracted load values (JSON) and extra notes added with /change.
+    data_json = Column(Text, nullable=False)
+    notes_json = Column(Text, nullable=True)
+
+    # Template used when the message was sent (None = default).
+    template_text = Column(Text, nullable=True)
+
+    # Previous version for /change undo: {"data": {...}, "notes": [...]}
+    previous_json = Column(Text, nullable=True)
+
+    edit_count = Column(Integer, default=0)
+
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False,
+        index=True,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "chat_id",
+            "message_id",
+            name="uq_load_messages_chat_message",
+        ),
+    )

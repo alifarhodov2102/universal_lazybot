@@ -7,6 +7,7 @@ Telegram bot for US trucking. Drivers and dispatchers send a **Rate Confirmation
 - **RC extraction**: broker, load #, references, every pickup and delivery, rate, miles, weight, reefer temperature
 - **PDF, scanned PDF, photo and screenshot** (OCR). Several screenshots of one RC are sent as one album
 - **Custom templates**: the user pastes one formatted load message, and Alice learns the format
+- **/change**: reply to a load message to fix the rate, times, temperature or add a note. The same message is updated
 - **Free trial**: 3 free RCs for every account
 - **Referrals**: `/invite` link. When the invited driver processes their first RC, both get 7 days of Pro
 - **Load history**: `/history`, `/week` (gross, miles, $/mile, best load), `/export` (CSV for Excel / Google Sheets)
@@ -21,6 +22,7 @@ Telegram bot for US trucking. Drivers and dispatchers send a **Rate Confirmation
 | Command | What it does |
 |---|---|
 | `/start` | Main menu |
+| `/change ...` | Reply to a load message to fix it (rate, times, TEMP, notes, undo) |
 | `/history` | Last 10 loads |
 | `/week` | This week's earnings |
 | `/export` | All loads as CSV |
@@ -72,6 +74,7 @@ handlers/
   chat.py               Alice conversation
   billing.py            Stars payments, /plans, /status
   growth.py             invite, history, week, export, language, reminders
+  load_edit.py          /change: edit a sent load message in place
   settings.py           /settings
   admin.py              admin panel and stats
 services/
@@ -79,6 +82,7 @@ services/
   extractor.py          AI + fallback extraction
   renderer.py           Telegram output (sandboxed templates)
   accounts.py           trial, Pro extension, referrals, load history
+  load_editor.py        /change: validation, rebuild, storage
 utils/
   i18n.py               EN / RU / UZ texts
   middlewares.py        throttling, subscription, activity tracking

@@ -174,7 +174,9 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "processed load (broker, load #, pickup and delivery city, "
             "dates, miles, rate, weight) so you can use /history, "
             "/week and /export. It is kept for 12 months and then deleted "
-            "automatically. The full document text is never stored. "
+            "automatically. The values of your last 7 days of load messages "
+            "are also kept so you can fix them with /change. "
+            "The full document text is never stored. "
             "Delete it anytime with /delete_history.\n\n"
             "3. <b>24-hour chat memory:</b> normal text conversations "
             "are stored for up to 24 hours so Alice can follow the "
@@ -194,7 +196,9 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "каждому грузу (брокер, номер груза, города погрузки и "
             "выгрузки, даты, мили, ставка, вес) для команд /history, "
             "/week и /export. Она хранится 12 месяцев и затем удаляется "
-            "автоматически. Полный текст документа не хранится. "
+            "автоматически. Данные сообщений о грузах за последние 7 дней "
+            "тоже хранятся, чтобы их можно было исправить через /change. "
+            "Полный текст документа не хранится. "
             "Удалить историю: /delete_history.\n\n"
             "3. <b>Память чата 24 часа:</b> обычные переписки хранятся "
             "до 24 часов, чтобы Alice понимала контекст, затем "
@@ -215,7 +219,8 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "ma’lumotni saqlaydi (broker, yuk raqami, yuklash va "
             "tushirish shahri, sanalar, mil, narx, og‘irlik). Bu /history, "
             "/week va /export uchun kerak. U 12 oy saqlanadi, so‘ng "
-            "avtomatik o‘chiriladi. Hujjatning to‘liq matni "
+            "avtomatik o‘chiriladi. Oxirgi 7 kunlik yuk xabarlari ma’lumoti "
+            "ham /change orqali tuzatish uchun saqlanadi. Hujjatning to‘liq matni "
             "saqlanmaydi. O‘chirish: /delete_history.\n\n"
             "3. <b>24 soatlik chat xotirasi:</b> oddiy yozishmalar "
             "suhbatni tushunish uchun 24 soatgacha saqlanadi, so‘ng "
@@ -242,6 +247,8 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "/set_template — teach Alice your format\n"
             "/my_template — view your format\n"
             "/reset_template — back to default\n\n"
+            "✏️ <b>Fix a load</b>\n"
+            "Reply to a load message with /change, e.g. /change rate 2800\n\n"
             "📊 <b>Your loads</b>\n"
             "/history — last 10 loads\n"
             "/week — this week’s earnings\n"
@@ -264,6 +271,8 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "/set_template — научить Alice вашему формату\n"
             "/my_template — посмотреть формат\n"
             "/reset_template — вернуть стандартный\n\n"
+            "✏️ <b>Исправить груз</b>\n"
+            "Ответьте на сообщение о грузе: /change ставка 2800\n\n"
             "📊 <b>Ваши грузы</b>\n"
             "/history — последние 10 грузов\n"
             "/week — заработок за неделю\n"
@@ -286,6 +295,8 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "/set_template — Alice’ga formatingizni o‘rgatish\n"
             "/my_template — formatni ko‘rish\n"
             "/reset_template — standart formatga qaytish\n\n"
+            "✏️ <b>Yukni tuzatish</b>\n"
+            "Yuk xabariga javob yozing: /change narx 2800\n\n"
             "📊 <b>Yuklaringiz</b>\n"
             "/history — oxirgi 10 ta yuk\n"
             "/week — shu haftalik daromad\n"
@@ -1015,6 +1026,110 @@ TEXTS: Dict[str, Dict[str, str]] = {
             "chalkash RC yuboryapti, men esa ularni hali ham tez "
             "tartibga solaman.\n\nQaytish: /plans  •  Bepul Pro: /invite"
         ),
+    },
+
+    # ---------------- /change (edit a load message) ----------------
+
+    "change_usage": {
+        "en": (
+            "✏️ <b>Fix a load message</b>\n\n"
+            "<b>Reply</b> to my load message with /change and what to fix:\n\n"
+            "<code>/change rate 2800</code>\n"
+            "<code>/change add TEMP 20C continuous</code>\n"
+            "<code>/change PU1 time 11/29 15:00</code>\n"
+            "<code>/change note: call 1 hour before</code>\n"
+            "<code>/change undo</code>\n\n"
+            "I update the same message. $/mile is recalculated automatically."
+        ),
+        "ru": (
+            "✏️ <b>Исправить сообщение о грузе</b>\n\n"
+            "<b>Ответьте</b> на моё сообщение о грузе командой /change и "
+            "напишите, что исправить:\n\n"
+            "<code>/change ставка 2800</code>\n"
+            "<code>/change добавь TEMP 20C continuous</code>\n"
+            "<code>/change PU1 время 11/29 15:00</code>\n"
+            "<code>/change заметка: позвонить за час</code>\n"
+            "<code>/change undo</code>\n\n"
+            "Я обновлю это же сообщение. $/mile пересчитается автоматически."
+        ),
+        "uz": (
+            "✏️ <b>Yuk xabarini tuzatish</b>\n\n"
+            "Mening yuk xabarimga /change bilan <b>javob yozing</b> va nimani "
+            "tuzatishni ayting:\n\n"
+            "<code>/change narx 2800</code>\n"
+            "<code>/change TEMP 20C continuous qo‘sh</code>\n"
+            "<code>/change PU1 vaqti 11/29 15:00</code>\n"
+            "<code>/change eslatma: 1 soat oldin qo‘ng‘iroq qilish</code>\n"
+            "<code>/change undo</code>\n\n"
+            "Men aynan shu xabarni yangilayman. $/mile avtomatik qayta hisoblanadi."
+        ),
+    },
+    "change_hint": {
+        "en": "To fix this load, reply to it with `/change` and what to change. Example: `/change rate 2800`",
+        "ru": "Чтобы исправить этот груз, ответьте на него `/change` и напишите, что изменить. Пример: `/change ставка 2800`",
+        "uz": "Bu yukni tuzatish uchun unga `/change` bilan javob yozing. Misol: `/change narx 2800`",
+    },
+    "change_not_found": {
+        "en": "🙄 I can only fix load messages I sent in the last 7 days. Reply to the load message itself.",
+        "ru": "🙄 Я могу исправлять только сообщения о грузе за последние 7 дней. Ответьте именно на сообщение с грузом.",
+        "uz": "🙄 Men faqat oxirgi 7 kunda yuborgan yuk xabarlarimni tuzata olaman. Aynan yuk xabariga javob yozing.",
+    },
+    "change_not_owner": {
+        "en": "🔒 Only the person who sent this RC can change it.",
+        "ru": "🔒 Изменить может только тот, кто отправил этот RC.",
+        "uz": "🔒 Buni faqat shu RC’ni yuborgan odam o‘zgartira oladi.",
+    },
+    "change_limit": {
+        "en": "😮‍💨 This load was changed {limit} times already. Send the RC again for a fresh message.",
+        "ru": "😮‍💨 Этот груз уже изменяли {limit} раз. Отправьте RC заново, чтобы получить новое сообщение.",
+        "uz": "😮‍💨 Bu yuk allaqachon {limit} marta o‘zgartirildi. Yangi xabar uchun RC’ni qayta yuboring.",
+    },
+    "change_not_understood": {
+        "en": (
+            "🤔 I didn’t catch what to change, so the message stays as it is.\n\n"
+            "Try: <code>/change rate 2800</code> or "
+            "<code>/change DEL1 time 12/01 09:00</code>"
+        ),
+        "ru": (
+            "🤔 Не поняла, что изменить, поэтому сообщение осталось без "
+            "изменений.\n\nПопробуйте: <code>/change ставка 2800</code> или "
+            "<code>/change DEL1 время 12/01 09:00</code>"
+        ),
+        "uz": (
+            "🤔 Nimani o‘zgartirishni tushunmadim, xabar o‘zgarmadi.\n\n"
+            "Masalan: <code>/change narx 2800</code> yoki "
+            "<code>/change DEL1 vaqti 12/01 09:00</code>"
+        ),
+    },
+    "change_failed": {
+        "en": "⚠️ I couldn’t make that change. Your load message was not touched. Please try again in a minute.",
+        "ru": "⚠️ Не получилось внести изменение. Сообщение о грузе не тронуто. Попробуйте через минуту.",
+        "uz": "⚠️ O‘zgartirib bo‘lmadi. Yuk xabaringizga tegilmadi. Bir daqiqadan so‘ng qayta urinib ko‘ring.",
+    },
+    "change_too_long": {
+        "en": "⚠️ With that change the message would be too long for Telegram, so I left it as it is.",
+        "ru": "⚠️ С этим изменением сообщение стало бы слишком длинным для Telegram, поэтому я его не меняла.",
+        "uz": "⚠️ Bu o‘zgarish bilan xabar Telegram uchun juda uzun bo‘lib qoladi, shuning uchun o‘zgartirmadim.",
+    },
+    "change_done": {
+        "en": "✅ <b>Updated:</b>\n{changes}",
+        "ru": "✅ <b>Обновлено:</b>\n{changes}",
+        "uz": "✅ <b>Yangilandi:</b>\n{changes}",
+    },
+    "change_undone": {
+        "en": "↩️ Done, the message is back to the previous version.",
+        "ru": "↩️ Готово, сообщение вернулось к прошлой версии.",
+        "uz": "↩️ Tayyor, xabar oldingi holatiga qaytdi.",
+    },
+    "change_nothing_to_undo": {
+        "en": "Nothing to undo yet.",
+        "ru": "Пока нечего отменять.",
+        "uz": "Hozircha bekor qiladigan narsa yo‘q.",
+    },
+    "change_sent_new": {
+        "en": "ℹ️ The old message can’t be edited anymore, so I sent the corrected one above.",
+        "ru": "ℹ️ Старое сообщение уже нельзя изменить, поэтому я отправила исправленное выше.",
+        "uz": "ℹ️ Eski xabarni endi tahrirlab bo‘lmaydi, shuning uchun tuzatilganini yuqorida yubordim.",
     },
 
     # ---------------- Alice chat errors ----------------

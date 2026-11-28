@@ -19,6 +19,7 @@ from config import (
 )
 from database.connection import AsyncSessionLocal
 from database.models import ChatMessage
+from handlers.load_edit import is_load_message
 from utils.i18n import DEFAULT_LANGUAGE, lang_for, t
 
 
@@ -1298,6 +1299,25 @@ async def alice_chat(
         prompt = message.text.strip()
 
     else:
+        return
+
+    # --------------------------------------------------------
+    # Plain reply to a load message: point to /change instead of
+    # letting the AI pretend it edited something. Costs no AI tokens.
+    # --------------------------------------------------------
+
+    replied = message.reply_to_message
+
+    if (
+        replied is not None
+        and replied.from_user is not None
+        and replied.from_user.id == (await bot.me()).id
+        and await is_load_message(chat_id, replied.message_id)
+    ):
+        await _send_with_retry(
+            message,
+            t("change_hint", await lang_for(message)),
+        )
         return
 
     # --------------------------------------------------------

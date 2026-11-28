@@ -27,6 +27,7 @@ from handlers import (
     settings,
     chat,
     growth,
+    load_edit,
     processor,
 )
 from utils.middlewares import (
@@ -459,6 +460,10 @@ async def main() -> None:
 
     dispatcher.include_router(
         growth.router
+    )
+
+    dispatcher.include_router(
+        load_edit.router
     )
 
     dispatcher.include_router(

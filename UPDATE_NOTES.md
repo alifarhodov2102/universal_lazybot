@@ -40,3 +40,21 @@ A free RC is only counted after the result is delivered. Failed files never use 
 - Revenue and DAU stats start counting from this update.
 - Existing free users also get the 3 free RCs, which works as a win-back.
 - To change the trial size or bonus days, set `FREE_TRIAL_RCS` or `REFERRAL_BONUS_DAYS` on Railway.
+
+## /change — fix a load message (new)
+Reply to Alice's load message with `/change ...`, e.g. `/change rate 2800`, `/change add TEMP 20C`, `/change PU1 time 11/29 15:00`, `/change note: call before`, `/change undo`.
+
+- The SAME message is edited in place, rebuilt with the same renderer and the same template it was sent with. $/mile and duration are recalculated.
+- The AI only returns which field to change; code validates every value. Unclear request = nothing changes.
+- The new text is fully built and checked before the old message is touched. If saving fails, the old text is put back.
+- Only the person who sent the RC (or an admin) can change it. Max 20 changes per load. Works for 7 days.
+- A plain reply to a load message (without /change) gets a short hint, no AI tokens used.
+- New table `load_messages` (created automatically, cleaned after 7 days). New files: `services/load_editor.py`, `handlers/load_edit.py`, `tests/test_load_edit.py`.
+
+### Test /change after deploying
+1. Send an RC, then reply to the result: `/change rate 3000`. The same message updates, and RATE and PER MILE change.
+2. `/change add TEMP 20C continuous`: a TEMP block appears.
+3. `/change undo`: the previous version comes back.
+4. `/change hello`: "didn't catch what to change", and the message is unchanged.
+5. Reply to the load message with plain text: you get the /change hint.
+6. With a custom template: `/change rate 2900` keeps your format.

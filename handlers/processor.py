@@ -30,6 +30,7 @@ from services.pdf_engine import (
     extract_text_async,
 )
 from services.extractor import smart_extract
+from services.load_editor import save_load_message
 from services.renderer import render_result
 from utils.i18n import lang_for, t
 
@@ -365,6 +366,15 @@ async def _after_success(
         "photo" if item.get("kind") == "photo" else "pdf",
     )
 
+    if item.get("result_message_id"):
+        await save_load_message(
+            chat_id,
+            item["result_message_id"],
+            uid,
+            data,
+            item.get("template_used"),
+        )
+
     if item.get("is_trial") and not await check_is_paid_user(uid):
         try:
             used = await consume_free_rc(uid)
@@ -562,13 +572,22 @@ async def process_user_queue(
                         t("q_sending", lang),
                     )
 
-                    await safe_send(
+                    sent_message = await safe_send(
                         bot,
                         chat_id=chat_id,
                         text=formatted,
                         reply_to_message_id=reply_id,
                         parse_mode=ParseMode.HTML,
                     )
+
+                    # Remember which message holds this load, so /change
+                    # can rebuild it later with the same template.
+                    item["result_message_id"] = getattr(
+                        sent_message,
+                        "message_id",
+                        None,
+                    )
+                    item["template_used"] = template
 
                     logger.info(
                         "Processing completed for user %s",

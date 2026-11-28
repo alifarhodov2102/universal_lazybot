@@ -30,7 +30,8 @@ from urllib.parse import quote
 
 from config import REFERRAL_BONUS_DAYS, WEEKLY_SUMMARY_HOUR_UTC
 from database.connection import AsyncSessionLocal
-from database.models import LoadRecord, User, UserActivity
+from database.models import LoadMessage, LoadRecord, User, UserActivity
+from services.load_editor import LOAD_EDIT_KEEP_DAYS
 from services.accounts import (
     fmt_date,
     get_loads,
@@ -411,6 +412,7 @@ COMMAND_MENU = {
     "en": [
         ("start", "Start / main menu"),
         ("history", "My last loads"),
+        ("change", "Fix a load: reply with /change"),
         ("week", "This week's earnings"),
         ("export", "Export loads to CSV"),
         ("invite", "Invite a driver, get free Pro"),
@@ -423,6 +425,7 @@ COMMAND_MENU = {
     "ru": [
         ("start", "Старт / главное меню"),
         ("history", "Мои последние грузы"),
+        ("change", "Исправить груз: ответьте /change"),
         ("week", "Заработок за неделю"),
         ("export", "Экспорт грузов в CSV"),
         ("invite", "Пригласить водителя, получить Pro"),
@@ -435,6 +438,7 @@ COMMAND_MENU = {
     "uz": [
         ("start", "Boshlash / asosiy menyu"),
         ("history", "Oxirgi yuklarim"),
+        ("change", "Yukni tuzatish: javobda /change"),
         ("week", "Haftalik daromad"),
         ("export", "Yuklarni CSV’ga eksport"),
         ("invite", "Haydovchini taklif qilib, Pro olish"),
@@ -632,6 +636,13 @@ async def cleanup_old_records() -> None:
             delete(UserActivity).where(
                 UserActivity.day
                 < (now - timedelta(days=ACTIVITY_KEEP_DAYS)).date()
+            )
+        )
+        # Load messages can be fixed with /change for 7 days.
+        await session.execute(
+            delete(LoadMessage).where(
+                LoadMessage.created_at
+                < now - timedelta(days=LOAD_EDIT_KEEP_DAYS)
             )
         )
         await session.commit()
