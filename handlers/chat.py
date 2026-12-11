@@ -33,7 +33,7 @@ logger = logging.getLogger("LazyAlice.Chat")
 # DeepSeek configuration
 # ============================================================
 
-DEEPSEEK_MODEL = "deepseek-v4-flash"
+DEEPSEEK_MODEL = "deepseek-flash"
 
 
 # ============================================================
