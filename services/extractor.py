@@ -18,7 +18,7 @@ logger = logging.getLogger("LazyAlice.Extractor")
 
 
 # Current DeepSeek API model.
-DEEPSEEK_MODEL = "deepseek-v4-flash"
+DEEPSEEK_MODEL = "deepseek-flash"
 
 # DeepSeek can occasionally take longer to finish sending a response,
 # especially when the API is under load. Thinking mode is disabled in
