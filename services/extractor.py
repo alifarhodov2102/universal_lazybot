@@ -70,6 +70,18 @@ LOAD_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+# ITS National rate confirmations use a strongly labeled numeric
+# "PRO #" as the shipment/load identifier. This deterministic pattern
+# is intentionally narrow so it can correct an occasional AI mistake
+# (for example, returning "Cell") without changing load-number handling
+# for documents that do not contain a numeric PRO #.
+ITS_PRO_NUMBER_RE = re.compile(
+    r"\bPRO\s*#\s*:?\s*"
+    r"([0-9][0-9\-]{3,29})\b",
+    re.IGNORECASE,
+)
+
 RATE_RE = re.compile(
     r"(?:"
     r"Carrier\s+Freight\s+Pay|"
@@ -1563,13 +1575,29 @@ async def smart_extract(
         data["weight"] = fallback_weight
 
     # Load number fallback
-    load_match = LOAD_RE.search(text)
+    #
+    # ITS National rate confirmations place the actual shipment ID in a
+    # clearly labeled numeric "PRO #" field. Give that explicit value
+    # priority even when AI returned a non-empty but incorrect word such
+    # as "Cell". Documents without a numeric PRO # keep the old behavior.
+    its_pro_match = ITS_PRO_NUMBER_RE.search(text)
 
-    if (
-        load_match
-        and is_missing(data.get("load_number"))
-    ):
-        data["load_number"] = load_match.group(1)
+    if its_pro_match:
+        data["load_number"] = its_pro_match.group(1)
+
+        logger.info(
+            "Recovered load number from explicit PRO #: %s",
+            data["load_number"],
+        )
+
+    else:
+        load_match = LOAD_RE.search(text)
+
+        if (
+            load_match
+            and is_missing(data.get("load_number"))
+        ):
+            data["load_number"] = load_match.group(1)
 
     # Rate fallback
     rate_match = RATE_RE.search(text)
