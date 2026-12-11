@@ -4,6 +4,7 @@ import logging
 import random
 import re
 import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from typing import Dict, List
 
@@ -14,11 +15,12 @@ from aiogram.exceptions import TelegramRetryAfter
 from sqlalchemy import delete, select
 
 from config import (
+    ADMIN_IDS,
     DEEPSEEK_API_KEY,
     DEEPSEEK_URL,
 )
 from database.connection import AsyncSessionLocal
-from database.models import ChatMessage
+from database.models import ChatMessage, User
 from handlers.load_edit import is_load_message
 from utils.i18n import DEFAULT_LANGUAGE, lang_for, t
 
@@ -56,6 +58,480 @@ CHAT_AI_SEMAPHORE = asyncio.Semaphore(
 )
 
 _user_last_reply_ts: dict[int, float] = {}
+
+
+# ============================================================
+# AI access + spend protection
+# ============================================================
+
+# Normal DeepSeek chat is available only to active Pro users and admins.
+# This protection lives here intentionally so a plain Telegram text message
+# cannot bypass the PDF subscription middleware and spend API balance.
+AI_CHAT_PRO_ONLY = True
+
+# Sliding-window limits. These count ACTUAL DeepSeek HTTP attempts, including
+# the one automatic retry used when DeepSeek returns an empty answer.
+USER_AI_REQUESTS_PER_10_MINUTES = 20
+USER_AI_REQUESTS_PER_24_HOURS = 100
+
+# Emergency account-wide circuit breakers for chat.py.
+# These limits apply only to conversational chat calls handled by this file.
+GLOBAL_AI_REQUESTS_PER_HOUR = 200
+GLOBAL_AI_TOKENS_PER_HOUR = 500_000
+
+AI_SHORT_WINDOW_SECONDS = 10 * 60
+AI_DAILY_WINDOW_SECONDS = 24 * 60 * 60
+AI_GLOBAL_WINDOW_SECONDS = 60 * 60
+
+_ai_protection_lock = asyncio.Lock()
+
+_user_short_ai_requests: dict[int, deque] = defaultdict(deque)
+_user_daily_ai_requests: dict[int, deque] = defaultdict(deque)
+_global_ai_requests: deque = deque()
+
+# (monotonic_timestamp, total_tokens)
+_global_ai_token_usage: deque = deque()
+
+
+class ChatRateLimitError(Exception):
+    """Alice blocked an AI request before it could spend API balance."""
+
+    def __init__(
+        self,
+        scope: str,
+        retry_after: int,
+    ) -> None:
+        self.scope = scope
+        self.retry_after = max(
+            1,
+            int(retry_after),
+        )
+
+        super().__init__(
+            f"AI chat protection triggered: "
+            f"{scope}, retry_after={self.retry_after}s"
+        )
+
+
+def _prune_timestamp_queue(
+    queue: deque,
+    now: float,
+    window_seconds: int,
+) -> None:
+    cutoff = now - window_seconds
+
+    while queue and queue[0] <= cutoff:
+        queue.popleft()
+
+
+def _prune_token_queue(
+    now: float,
+) -> None:
+    cutoff = now - AI_GLOBAL_WINDOW_SECONDS
+
+    while (
+        _global_ai_token_usage
+        and _global_ai_token_usage[0][0] <= cutoff
+    ):
+        _global_ai_token_usage.popleft()
+
+
+def _retry_after_from_queue(
+    queue: deque,
+    now: float,
+    window_seconds: int,
+) -> int:
+    if not queue:
+        return 1
+
+    return max(
+        1,
+        int(
+            queue[0]
+            + window_seconds
+            - now
+        )
+        + 1,
+    )
+
+
+async def _reserve_ai_request(
+    user_id: int,
+) -> None:
+    """
+    Reserve one DeepSeek request slot before making the HTTP request.
+
+    This is deliberately checked immediately before client.post(), so an
+    empty-response retry also consumes a slot. A spammer therefore cannot
+    multiply requests through retry behavior.
+    """
+    now = time.monotonic()
+
+    async with _ai_protection_lock:
+        user_short = _user_short_ai_requests[user_id]
+        user_daily = _user_daily_ai_requests[user_id]
+
+        _prune_timestamp_queue(
+            user_short,
+            now,
+            AI_SHORT_WINDOW_SECONDS,
+        )
+
+        _prune_timestamp_queue(
+            user_daily,
+            now,
+            AI_DAILY_WINDOW_SECONDS,
+        )
+
+        _prune_timestamp_queue(
+            _global_ai_requests,
+            now,
+            AI_GLOBAL_WINDOW_SECONDS,
+        )
+
+        _prune_token_queue(
+            now
+        )
+
+        if (
+            len(user_short)
+            >= USER_AI_REQUESTS_PER_10_MINUTES
+        ):
+            retry_after = _retry_after_from_queue(
+                user_short,
+                now,
+                AI_SHORT_WINDOW_SECONDS,
+            )
+
+            logger.warning(
+                "Blocked AI chat burst for user=%s: "
+                "%s requests in 10 minutes.",
+                user_id,
+                len(user_short),
+            )
+
+            raise ChatRateLimitError(
+                "user_short",
+                retry_after,
+            )
+
+        if (
+            len(user_daily)
+            >= USER_AI_REQUESTS_PER_24_HOURS
+        ):
+            retry_after = _retry_after_from_queue(
+                user_daily,
+                now,
+                AI_DAILY_WINDOW_SECONDS,
+            )
+
+            logger.warning(
+                "Blocked daily AI chat limit for user=%s: "
+                "%s requests in 24 hours.",
+                user_id,
+                len(user_daily),
+            )
+
+            raise ChatRateLimitError(
+                "user_daily",
+                retry_after,
+            )
+
+        if (
+            len(_global_ai_requests)
+            >= GLOBAL_AI_REQUESTS_PER_HOUR
+        ):
+            retry_after = _retry_after_from_queue(
+                _global_ai_requests,
+                now,
+                AI_GLOBAL_WINDOW_SECONDS,
+            )
+
+            logger.error(
+                "GLOBAL AI CHAT CIRCUIT BREAKER: "
+                "%s requests already made in the last hour.",
+                len(_global_ai_requests),
+            )
+
+            raise ChatRateLimitError(
+                "global_requests",
+                retry_after,
+            )
+
+        tokens_last_hour = sum(
+            item[1]
+            for item in _global_ai_token_usage
+        )
+
+        if (
+            tokens_last_hour
+            >= GLOBAL_AI_TOKENS_PER_HOUR
+        ):
+            if _global_ai_token_usage:
+                retry_after = max(
+                    1,
+                    int(
+                        _global_ai_token_usage[0][0]
+                        + AI_GLOBAL_WINDOW_SECONDS
+                        - now
+                    )
+                    + 1,
+                )
+            else:
+                retry_after = AI_GLOBAL_WINDOW_SECONDS
+
+            logger.error(
+                "GLOBAL AI TOKEN CIRCUIT BREAKER: "
+                "%s chat tokens already used in the last hour.",
+                tokens_last_hour,
+            )
+
+            raise ChatRateLimitError(
+                "global_tokens",
+                retry_after,
+            )
+
+        # Reserve only after every check passes.
+        user_short.append(now)
+        user_daily.append(now)
+        _global_ai_requests.append(now)
+
+
+async def _record_ai_usage(
+    user_id: int,
+    chat_id: int,
+    usage: dict,
+) -> None:
+    """
+    Record token usage returned by DeepSeek and expose it in Railway logs.
+
+    This makes any future spending spike traceable to the Telegram user/chat
+    that caused it. No message content is logged here.
+    """
+    try:
+        prompt_tokens = int(
+            usage.get("prompt_tokens")
+            or 0
+        )
+
+        completion_tokens = int(
+            usage.get("completion_tokens")
+            or 0
+        )
+
+        total_tokens = int(
+            usage.get("total_tokens")
+            or (
+                prompt_tokens
+                + completion_tokens
+            )
+            or 0
+        )
+
+        cache_hit_tokens = int(
+            usage.get("prompt_cache_hit_tokens")
+            or 0
+        )
+
+        cache_miss_tokens = int(
+            usage.get("prompt_cache_miss_tokens")
+            or 0
+        )
+
+    except (TypeError, ValueError, AttributeError):
+        logger.warning(
+            "DeepSeek returned malformed usage data "
+            "for user=%s chat=%s: %r",
+            user_id,
+            chat_id,
+            usage,
+        )
+        return
+
+    if total_tokens > 0:
+        now = time.monotonic()
+
+        async with _ai_protection_lock:
+            _prune_token_queue(
+                now
+            )
+
+            _global_ai_token_usage.append(
+                (
+                    now,
+                    total_tokens,
+                )
+            )
+
+    logger.info(
+        "DeepSeek chat usage user=%s chat=%s: "
+        "prompt=%s completion=%s total=%s "
+        "cache_hit=%s cache_miss=%s",
+        user_id,
+        chat_id,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cache_hit_tokens,
+        cache_miss_tokens,
+    )
+
+    # A normal Alice chat should be nowhere near this. Flag it loudly if
+    # DeepSeek ever reports unexpectedly huge usage again.
+    if total_tokens >= 10_000:
+        logger.error(
+            "ABNORMAL DEEPSEEK CHAT USAGE: "
+            "user=%s chat=%s total_tokens=%s",
+            user_id,
+            chat_id,
+            total_tokens,
+        )
+
+
+def _subscription_is_active(
+    user: User | None,
+) -> bool:
+    if not user:
+        return False
+
+    if not bool(
+        getattr(
+            user,
+            "is_pro",
+            False,
+        )
+    ):
+        return False
+
+    expiry = getattr(
+        user,
+        "expiry_date",
+        None,
+    )
+
+    if expiry is None:
+        return False
+
+    # Existing database values are stored as UTC-naive DateTime. Keep this
+    # tolerant in case a timezone-aware value is returned in the future.
+    if getattr(
+        expiry,
+        "tzinfo",
+        None,
+    ):
+        expiry = expiry.replace(
+            tzinfo=None
+        )
+
+    return expiry > datetime.utcnow()
+
+
+async def _has_ai_chat_access(
+    user_id: int,
+) -> bool:
+    """
+    Admins always have access. Everybody else needs an active Pro expiry.
+
+    Fail closed if PostgreSQL cannot be checked: a temporary DB problem must
+    never turn into unrestricted paid API access.
+    """
+    if user_id in ADMIN_IDS:
+        return True
+
+    if not AI_CHAT_PRO_ONLY:
+        return True
+
+    async with AsyncSessionLocal() as session:
+        try:
+            result = await session.execute(
+                select(User).where(
+                    User.tg_id == user_id
+                )
+            )
+
+            user = result.scalar_one_or_none()
+
+            return _subscription_is_active(
+                user
+            )
+
+        except Exception:
+            logger.exception(
+                "Could not verify AI chat access for user=%s. "
+                "Blocking DeepSeek request for safety.",
+                user_id,
+            )
+
+            return False
+
+
+def _pro_required_text(
+    language: str,
+) -> str:
+    if language == "ru":
+        return (
+            "💎 Обычный чат с Alice доступен пользователям Pro. "
+            "Используйте /plans, чтобы открыть чат."
+        )
+
+    if language == "uz":
+        return (
+            "💎 Alice bilan oddiy AI chat Pro foydalanuvchilar uchun. "
+            "Chatni ochish uchun /plans dan foydalaning."
+        )
+
+    return (
+        "💎 Regular AI chat with Alice is available for Pro users. "
+        "Use /plans to unlock chat."
+    )
+
+
+def _rate_limit_text(
+    language: str,
+    error: ChatRateLimitError,
+) -> str:
+    minutes = max(
+        1,
+        (error.retry_after + 59) // 60,
+    )
+
+    if error.scope in {
+        "global_requests",
+        "global_tokens",
+    }:
+        if language == "ru":
+            return (
+                "🛡 Alice временно остановила AI-чат из-за "
+                "аномально высокой нагрузки. Попробуйте позже."
+            )
+
+        if language == "uz":
+            return (
+                "🛡 Juda yuqori faollik sabab Alice AI chatni "
+                "vaqtincha to‘xtatdi. Keyinroq urinib ko‘ring."
+            )
+
+        return (
+            "🛡 Alice temporarily paused AI chat because of "
+            "unusually high activity. Try again later."
+        )
+
+    if language == "ru":
+        return (
+            "🐌 Слишком много сообщений подряд. "
+            f"Попробуйте снова примерно через {minutes} мин."
+        )
+
+    if language == "uz":
+        return (
+            "🐌 Juda ko‘p xabar ketma-ket yuborildi. "
+            f"Taxminan {minutes} daqiqadan keyin yana urinib ko‘ring."
+        )
+
+    return (
+        "🐌 Too many AI messages too quickly. "
+        f"Try again in about {minutes} min."
+    )
 
 
 # ============================================================
@@ -732,6 +1208,8 @@ class EmptyDeepSeekResponseError(Exception):
 async def deepseek_chat(
     user_text: str,
     history: List[Dict[str, str]],
+    user_id: int,
+    chat_id: int,
 ) -> str:
     """
     Send a conversational request to DeepSeek.
@@ -788,6 +1266,11 @@ async def deepseek_chat(
                         "DeepSeek chat request attempt %s/%s.",
                         attempt,
                         MAX_EMPTY_RESPONSE_ATTEMPTS,
+                    )
+
+                    # Reserve immediately before the paid API call.
+                    await _reserve_ai_request(
+                        user_id
                     )
 
                     response = await client.post(
@@ -855,6 +1338,12 @@ async def deepseek_chat(
                     usage = data.get(
                         "usage",
                         {}
+                    )
+
+                    await _record_ai_usage(
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        usage=usage,
                     )
 
                     if not reply:
@@ -1321,6 +1810,50 @@ async def alice_chat(
         return
 
     # --------------------------------------------------------
+    # Creator questions
+    # --------------------------------------------------------
+
+    # This response is local and costs zero DeepSeek tokens, so it can stay
+    # available even when the user does not have Pro.
+    if _is_creator_question(
+        prompt
+    ):
+        reply = _creator_response(
+            prompt
+        )
+
+        await _send_with_retry(
+            message,
+            reply,
+        )
+
+        return
+
+    # --------------------------------------------------------
+    # Paid AI-chat access check
+    # --------------------------------------------------------
+
+    lang = await lang_for(message)
+
+    if not await _has_ai_chat_access(
+        user_id
+    ):
+        logger.warning(
+            "Blocked non-Pro AI chat request for user=%s chat=%s.",
+            user_id,
+            chat_id,
+        )
+
+        await _send_with_retry(
+            message,
+            _pro_required_text(
+                lang
+            ),
+        )
+
+        return
+
+    # --------------------------------------------------------
     # Load recent 24-hour conversation memory
     # --------------------------------------------------------
 
@@ -1337,43 +1870,15 @@ async def alice_chat(
     )
 
     # --------------------------------------------------------
-    # Creator questions
-    # --------------------------------------------------------
-
-    # Answer creator questions locally.
-    # No DeepSeek request is needed for this, but the successful
-    # exchange is still stored so follow-up conversation remains natural.
-    if _is_creator_question(
-        prompt
-    ):
-        reply = _creator_response(
-            prompt
-        )
-
-        await _send_with_retry(
-            message,
-            reply,
-        )
-
-        await save_chat_exchange(
-            tg_user_id=user_id,
-            chat_id=chat_id,
-            user_text=prompt,
-            assistant_text=reply,
-        )
-
-        return
-
-    # --------------------------------------------------------
     # Normal Alice chat
     # --------------------------------------------------------
-
-    lang = await lang_for(message)
 
     try:
         reply = await deepseek_chat(
             prompt,
             history,
+            user_id=user_id,
+            chat_id=chat_id,
         )
 
         # Send first. If Telegram delivery fails, do not save a reply
@@ -1388,6 +1893,24 @@ async def alice_chat(
             chat_id=chat_id,
             user_text=prompt,
             assistant_text=reply,
+        )
+
+    except ChatRateLimitError as exc:
+        logger.warning(
+            "AI chat protection blocked user=%s chat=%s "
+            "scope=%s retry_after=%ss.",
+            user_id,
+            chat_id,
+            exc.scope,
+            exc.retry_after,
+        )
+
+        await _send_with_retry(
+            message,
+            _rate_limit_text(
+                lang,
+                exc,
+            ),
         )
 
     except EmptyDeepSeekResponseError:
