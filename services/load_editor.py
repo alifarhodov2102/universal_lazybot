@@ -33,7 +33,7 @@ from services.renderer import _parse_number, render_result
 
 logger = logging.getLogger("LazyAlice.LoadEditor")
 
-DEEPSEEK_MODEL = "deepseek-v4-flash"
+DEEPSEEK_MODEL = "deepseek-flash"
 
 # How long a load message can still be changed.
 LOAD_EDIT_KEEP_DAYS = 7
